@@ -3,6 +3,7 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::{mem::size_of, ops::Deref, ptr, slice};
 use read_fonts::tables::cmap::{MapVariant, UvsSubtable};
+use read_fonts::tables::cmpt::Cmpt;
 use read_fonts::types::GlyphId;
 use read_fonts::TableProvider;
 use yoke::{Yoke, Yokeable};
@@ -21,6 +22,24 @@ use read_fonts::model::{
     Tables,
 };
 
+/// Selects how [`ShaperFont`] resolves Unicode codepoints to nominal glyph IDs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CharmapMode {
+    /// Use the zero-copy `CMPT` table directly when present (bypassing the 1 KB
+    /// `CharmapCache`), otherwise use `CharmapCache` over `cmap`.
+    #[default]
+    Auto,
+    /// Always use the 1 KB `CharmapCache` over `cmap` (ignoring `CMPT`).
+    Cached,
+    /// Always query `Charmap::map_unicode` directly without caching (ignoring `CMPT`).
+    Uncached,
+    /// Use `Charmap::map_unicode_batched` for batch lookups and uncached
+    /// `Charmap::map_unicode` for scalar lookups (ignoring `CMPT`).
+    Batched,
+    /// Always use `CMPT` directly (returns `None` when no `CMPT` table is present).
+    CmptOnly,
+}
+
 /// A font configured for shaping and font queries.
 ///
 /// Uses the font's own character map and metrics by default. A scale and
@@ -34,6 +53,9 @@ pub struct ShaperFont<'a, 'f> {
     units_per_em: u16,
     apply_trak: bool,
     charmap: Charmap<'a>,
+    cmpt: Option<&'a Cmpt<'a>>,
+    charmap_mode: CharmapMode,
+    cmap_cache: Option<&'a CharmapCache>,
     glyph_metrics: Once<GlyphMetrics<'a>>,
     cache: Option<&'a LayoutCache>,
     pub(crate) scale: Scale,
@@ -55,6 +77,9 @@ const _: () = {
             units_per_em,
             apply_trak,
             charmap,
+            cmpt,
+            charmap_mode,
+            cmap_cache,
             glyph_metrics,
             cache,
             scale,
@@ -69,6 +94,9 @@ const _: () = {
         assert_send_sync(units_per_em);
         assert_send_sync(apply_trak);
         assert_send_sync(charmap);
+        assert_send_sync(cmpt);
+        assert_send_sync(charmap_mode);
+        assert_send_sync(cmap_cache);
         assert_send_sync(glyph_metrics);
         assert_send_sync(cache);
         assert_send_sync(scale);
@@ -95,6 +123,12 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
             (EMPTY_OT_DATA.clone(), EMPTY_AAT_DATA.clone(), false)
         };
         let scale = Scale::default();
+        let cmpt = font.cmpt();
+        let cmap_cache = if cmpt.is_none() {
+            cache.map(LayoutCache::cmap)
+        } else {
+            None
+        };
         Self {
             font,
             ot,
@@ -102,11 +136,35 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
             units_per_em: font.units_per_em(),
             apply_trak,
             charmap: font.charmap(),
+            cmpt,
+            charmap_mode: CharmapMode::Auto,
+            cmap_cache,
             glyph_metrics: Once::new(),
             cache,
             scale,
             funcs: None,
         }
+    }
+
+    /// Sets the character mapping strategy used by default glyph lookups.
+    pub fn set_charmap_mode(&mut self, mode: CharmapMode) {
+        self.charmap_mode = mode;
+        self.cmap_cache = match mode {
+            CharmapMode::Cached => self.cache.map(LayoutCache::cmap),
+            CharmapMode::Auto if self.cmpt.is_none() => self.cache.map(LayoutCache::cmap),
+            _ => None,
+        };
+    }
+
+    /// Returns a new shaping font with the specified character mapping strategy.
+    pub fn with_charmap_mode(mut self, mode: CharmapMode) -> Self {
+        self.set_charmap_mode(mode);
+        self
+    }
+
+    /// Returns the active character mapping strategy.
+    pub fn charmap_mode(&self) -> CharmapMode {
+        self.charmap_mode
     }
 
     /// Returns the currently active normalized coordinates.
@@ -189,10 +247,25 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
 
     /// Maps a character using the font's own charmap.
     pub fn default_nominal_glyph(&self, codepoint: u32) -> Option<GlyphId> {
-        if let Some(gid) = self.cmap_cache().and_then(|cache| cache.get(codepoint)) {
+        match self.charmap_mode {
+            CharmapMode::Auto => {
+                if let Some(cmpt) = self.cmpt {
+                    return cmpt.map_codepoint(codepoint);
+                }
+                self.default_nominal_glyph_cached(codepoint)
+            }
+            CharmapMode::CmptOnly => self.cmpt.and_then(|cmpt| cmpt.map_codepoint(codepoint)),
+            CharmapMode::Cached => self.default_nominal_glyph_cached(codepoint),
+            CharmapMode::Uncached | CharmapMode::Batched => self.map_unicode(codepoint),
+        }
+    }
+
+    #[inline]
+    fn default_nominal_glyph_cached(&self, codepoint: u32) -> Option<GlyphId> {
+        if let Some(gid) = self.cmap_cache.and_then(|cache| cache.get(codepoint)) {
             Some(gid.into())
         } else if let Some(gid) = self.map_unicode(codepoint) {
-            if let Some(cache) = self.cmap_cache() {
+            if let Some(cache) = self.cmap_cache {
                 cache.set(codepoint, gid.to_u32());
             }
             Some(gid)
@@ -212,6 +285,27 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
 
     /// Maps a batch of codepoints using the font's own charmap.
     pub fn default_nominal_glyphs(&self, glyphs: NominalGlyphs<'_>) -> usize {
+        match self.charmap_mode {
+            CharmapMode::Auto => {
+                if let Some(cmpt) = self.cmpt {
+                    return cmpt.map_batched(glyphs.into_iter());
+                }
+                self.default_nominal_glyphs_scalar(glyphs)
+            }
+            CharmapMode::CmptOnly => self
+                .cmpt
+                .map_or(0, |cmpt| cmpt.map_batched(glyphs.into_iter())),
+            CharmapMode::Batched if self.symbol_font_page() == 0 => {
+                self.charmap.map_unicode_batched(glyphs.into_iter())
+            }
+            CharmapMode::Cached | CharmapMode::Uncached | CharmapMode::Batched => {
+                self.default_nominal_glyphs_scalar(glyphs)
+            }
+        }
+    }
+
+    #[inline]
+    fn default_nominal_glyphs_scalar(&self, glyphs: NominalGlyphs<'_>) -> usize {
         let mut done = 0;
         for (codepoint, glyph) in glyphs {
             match self.default_nominal_glyph(codepoint) {
@@ -714,7 +808,7 @@ pub(crate) struct LayoutCache {
     pub ot: OtCache,
     pub aat: AatCache,
     pub languages: crate::plan::LanguageCache,
-    pub cmap: CharmapCache,
+    cmap: Once<Box<CharmapCache>>,
     pub glyph_names: GlyphNameCache,
     symbol_font_page: Once<u16>,
     legacy_uvs: Once<Option<Box<CachedLegacyUvs>>>,
@@ -736,7 +830,7 @@ impl LayoutCache {
             ot,
             aat,
             languages: crate::plan::LanguageCache::default(),
-            cmap: CharmapCache::new(),
+            cmap: Once::new(),
             glyph_names: Once::new(),
             symbol_font_page: Once::new(),
             legacy_uvs: Once::new(),
@@ -756,6 +850,10 @@ impl LayoutCache {
             })
             .as_deref()
             .map(Yoke::get)
+    }
+
+    pub(crate) fn cmap(&self) -> &CharmapCache {
+        self.cmap.get_or_init(|| Box::new(CharmapCache::new()))
     }
 }
 
@@ -792,10 +890,6 @@ impl<'a> ShaperFont<'a, '_> {
 
     pub(crate) fn has_glyph(&self, codepoint: u32) -> bool {
         self.nominal_glyph(codepoint).is_some()
-    }
-
-    fn cmap_cache(&self) -> Option<&CharmapCache> {
-        self.cache.map(|cache| &cache.cmap)
     }
 
     fn symbol_font_page(&self) -> u16 {

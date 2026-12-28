@@ -24,10 +24,10 @@ inherits = "release"
 [workspace.dependencies]
 harfrust = { version = "0.16.2", path = "./harfrust", default-features = false }
 # Pin experimental CMPT branch of fontations for Experiment 1.
-read-fonts = { version = "0.47.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "f42c8a03c5efe1df5ba1c549c10880b163a99f35", default-features = false }
-skrifa = { version = "0.50.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "f42c8a03c5efe1df5ba1c549c10880b163a99f35", default-features = false }
-skera = { version = "0.10.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "f42c8a03c5efe1df5ba1c549c10880b163a99f35" }
-write-fonts = { version = "0.56.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "f42c8a03c5efe1df5ba1c549c10880b163a99f35", default-features = false }
+read-fonts = { version = "0.47.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "2be15cb1d0ecfac32ad6e0270068faa980c000ef", default-features = false }
+skrifa = { version = "0.50.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "2be15cb1d0ecfac32ad6e0270068faa980c000ef", default-features = false }
+skera = { version = "0.10.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "2be15cb1d0ecfac32ad6e0270068faa980c000ef" }
+write-fonts = { version = "0.56.0", git = "https://github.com/rsheeter/fontations_dfrg", rev = "2be15cb1d0ecfac32ad6e0270068faa980c000ef", default-features = false }
 
 [workspace.lints.rust]
 unused_qualifications = "warn"

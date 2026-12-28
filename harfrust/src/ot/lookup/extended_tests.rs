@@ -321,7 +321,7 @@ fn gdef_14_caches_resolved_wide_tables() {
     bytes.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 8]);
     bytes.extend_from_slice(&[0, 4, 0, 0, 1, 1, 0, 0, 1, 0, 2, 0, 0, 0]);
     let gdef = Gdef::read(FontData::new(&bytes)).unwrap();
-    let cache = CachedGdef::new(&gdef, &Budget::for_table_bytes(bytes.len()));
+    let cache = CachedGdef::new(&gdef, false, &Budget::for_table_bytes(bytes.len()));
     assert_eq!(cache.classes.get(GlyphId::new(65538)), 3);
     assert_eq!(cache.mark_classes.get(GlyphId::new(65538)), 7);
     assert_eq!(cache.mark_sets.len(), 1);

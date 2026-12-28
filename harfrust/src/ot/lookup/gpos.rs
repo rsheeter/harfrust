@@ -539,10 +539,14 @@ pub(crate) struct ClassPairs<'a> {
 }
 
 impl<'a> ClassPairs<'a> {
-    pub fn new(table: &PairPosFormat2<'a>) -> Self {
+    pub fn new(
+        table: &PairPosFormat2<'a>,
+        baked1: Option<ClassDef<'a>>,
+        baked2: Option<ClassDef<'a>>,
+    ) -> Self {
         Self::from_parts(
-            ClassDef::new(table.class_def1()),
-            ClassDef::new(table.class_def2()),
+            baked1.unwrap_or_else(|| ClassDef::new(table.class_def1())),
+            baked2.unwrap_or_else(|| ClassDef::new(table.class_def2())),
             table.class_value_records(),
             table.offset_data(),
             table.class2_count_byte_range().end,
@@ -551,10 +555,14 @@ impl<'a> ClassPairs<'a> {
         )
     }
 
-    pub fn new_wide(table: &PairPosFormat4<'a>) -> Self {
+    pub fn new_wide(
+        table: &PairPosFormat4<'a>,
+        baked1: Option<ClassDef<'a>>,
+        baked2: Option<ClassDef<'a>>,
+    ) -> Self {
         Self::from_parts(
-            ClassDef::new(table.class_def1()),
-            ClassDef::new(table.class_def2()),
+            baked1.unwrap_or_else(|| ClassDef::new(table.class_def1())),
+            baked2.unwrap_or_else(|| ClassDef::new(table.class_def2())),
             table.class_value_records(),
             table.offset_data(),
             table.class2_count_byte_range().end,
@@ -648,10 +656,11 @@ impl<'a> PairPos2<'a> {
         if pairs.matrix.is_none() {
             return Ok(None);
         }
+        let need_caches = with_caches && (!pairs.class_def1.is_flat() || !pairs.class_def2.is_flat());
         Ok(Some(Self {
             class_def1: pairs.class_def1,
             class_def2: pairs.class_def2,
-            caches: pair_caches(with_caches, budget)?,
+            caches: pair_caches(need_caches, budget)?,
             records: pairs.records,
         }))
     }
@@ -861,11 +870,12 @@ impl<'a> PairKern2<'a> {
         else {
             return Ok(None);
         };
+        let need_caches = with_caches && (!pairs.class_def1.is_flat() || !pairs.class_def2.is_flat());
         Ok(Some(Self {
             matrix,
             class_def1: pairs.class_def1,
             class_def2: pairs.class_def2,
-            caches: pair_caches(with_caches, budget)?,
+            caches: pair_caches(need_caches, budget)?,
             class1_count: pairs.class1_count,
             class2_count: pairs.class2_count,
         }))
@@ -1611,7 +1621,7 @@ mod tests {
         ];
         let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
         let table = PairPosFormat2::read(FontData::new(&bytes)).unwrap();
-        let pairs = ClassPairs::new(&table);
+        let pairs = ClassPairs::new(&table, None, None);
         assert!(pairs.matrix.is_none());
         assert!(PairKern2::new(&pairs, false, &Budget::new(0, 0))
             .unwrap()

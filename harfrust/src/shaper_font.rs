@@ -40,6 +40,24 @@ pub enum CharmapMode {
     CmptOnly,
 }
 
+/// Selects how [`ShaperFont`] uses the experimental zero-copy `LYTX` layout
+/// accelerator table when present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutAccelMode {
+    /// Use all available `LYTX` sections (GDEF, lookup/subtable digests, and
+    /// flat `ClassDef` arrays) when a valid `LYTX` table is present.
+    #[default]
+    Auto,
+    /// Ignore `LYTX` completely and use baseline HarfRust layout accelerators.
+    Baseline,
+    /// Use baked `LYTX` `GDEF` properties/mark sets and lookup/subtable
+    /// `SetDigest` gating, without flat `ClassDef` arrays.
+    LytxDigestsAndGdef,
+    /// Use all baked `LYTX` sections, including deduplicated flat `ClassDef`
+    /// arrays that eliminate `PairPos2Caches` and `ChainClassCaches`.
+    LytxFull,
+}
+
 /// A font configured for shaping and font queries.
 ///
 /// Uses the font's own character map and metrics by default. A scale and
@@ -165,6 +183,22 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
     /// Returns the active character mapping strategy.
     pub fn charmap_mode(&self) -> CharmapMode {
         self.charmap_mode
+    }
+
+    /// Sets the experimental `LYTX` layout acceleration strategy.
+    pub fn set_layout_accel_mode(&mut self, mode: LayoutAccelMode) {
+        self.ot.set_layout_accel_mode(mode);
+    }
+
+    /// Returns a new shaping font with the specified `LYTX` layout acceleration strategy.
+    pub fn with_layout_accel_mode(mut self, mode: LayoutAccelMode) -> Self {
+        self.set_layout_accel_mode(mode);
+        self
+    }
+
+    /// Returns the active `LYTX` layout acceleration strategy.
+    pub fn layout_accel_mode(&self) -> LayoutAccelMode {
+        self.ot.layout_accel_mode()
     }
 
     /// Returns the currently active normalized coordinates.

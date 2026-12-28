@@ -23,12 +23,13 @@ use super::apply::{ApplyContext, MappingCache, WouldApplyContext};
 use crate::budget::{Budget, Exhausted};
 use crate::once::Once;
 use crate::set_digest::SetDigest;
-use crate::GlyphInfo;
+use crate::{GlyphInfo, LayoutAccelMode};
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::ops::Range;
 pub(crate) use coverage::{ClassDef, Coverage};
 use gpos::SecondGlyph;
 use read_fonts::model::Tables;
+use read_fonts::tables::lytx::Lytx;
 use read_fonts::types::GlyphId;
 use read_fonts::{FontData, FontRead};
 use yoke::erased::ErasedArcCart;
@@ -73,16 +74,27 @@ impl LookupCache {
         }
     }
 
+    #[cfg(test)]
     pub fn get(&self, index: u16) -> Option<&CachedLookup<'_>> {
+        self.get_with_mode(index, LayoutAccelMode::Auto)
+    }
+
+    #[inline(always)]
+    pub fn get_if_cached(&self, index: u16) -> Option<Option<&CachedLookup<'_>>> {
+        let cell = self.lookups.get(usize::from(index))?;
+        cell.get().map(|opt| opt.as_deref().map(Yoke::get))
+    }
+
+    pub fn get_with_mode(&self, index: u16, mode: LayoutAccelMode) -> Option<&CachedLookup<'_>> {
         let cell = self.lookups.get(usize::from(index))?;
         // Checked before `get_or_init`, whose initializer would otherwise
         // weigh down the path taken every time.
         let lookup = match cell.get() {
             Some(lookup) => lookup,
             None => cell.get_or_init(|| {
-                let budget = self.budget.as_deref()?;
+                let budget = self.budget.as_ref()?;
                 budget.alloc::<CachedLookupRef>(1).ok()?;
-                cache_lookup(self.tables.clone()?, self.is_subst, index, budget).map(Box::new)
+                cache_lookup(self.tables.clone()?, self.is_subst, index, mode, budget).map(Box::new)
             }),
         };
         lookup.as_deref().map(Yoke::get)
@@ -93,15 +105,20 @@ impl LookupCache {
 /// the bytes of a lookup made up for a font that lacks one.
 pub(crate) type CachedLookupRef = Yoke<CachedLookup<'static>, ErasedArcCart>;
 
+/// A lazily materialized subtable kept with the font's shared tables.
+pub(crate) type CachedSubtableRef = Yoke<CachedSubtable<'static>, ErasedArcCart>;
+
 /// Parses lookup `index` of GSUB, or GPOS if `is_subst` is false.
 pub(crate) fn cache_lookup(
     tables: Arc<Tables>,
     is_subst: bool,
     index: u16,
-    budget: &Budget,
+    mode: LayoutAccelMode,
+    budget: &Arc<Budget>,
 ) -> Option<CachedLookupRef> {
+    let tables_for_lazy = tables.clone();
     Yoke::try_attach_to_cart(tables, |tables| {
-        build::build_lookup(tables, is_subst, index, budget)
+        build::build_lookup(&tables_for_lazy, tables, is_subst, index, mode, budget)
     })
     .ok()
     .map(Yoke::erase_arc_cart)
@@ -136,7 +153,77 @@ pub struct CachedLookup<'a> {
     uses_class_cache: bool,
     /// Applies the subtables in turn, chosen for their number and kinds.
     walk: WalkFn,
-    subtables: Vec<CachedSubtable<'a>>,
+    subtables: CachedSubtables<'a>,
+}
+
+#[derive(Yokeable)]
+enum CachedSubtables<'a> {
+    Eager(Vec<CachedSubtable<'a>>),
+    Lazy {
+        lytx: Lytx<'a>,
+        lazy: LazySubtables,
+    },
+}
+
+impl<'a> CachedSubtables<'a> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Eager(v) => v.len(),
+            Self::Lazy { lazy, .. } => usize::from(lazy.subtable_count),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> core::slice::Iter<'_, CachedSubtable<'a>> {
+        match self {
+            Self::Eager(v) => v.iter(),
+            Self::Lazy { .. } => [].iter(),
+        }
+    }
+}
+
+struct LazySubtables {
+    tables: Arc<Tables>,
+    budget: Arc<Budget>,
+    is_subst: bool,
+    is_reversed: bool,
+    use_class_defs: bool,
+    subtable_start: u32,
+    subtable_count: u16,
+    slots: Box<[Once<Option<Box<CachedSubtableRef>>>]>,
+}
+
+impl LazySubtables {
+    #[inline]
+    fn get_or_build(&self, position: usize) -> Option<&CachedSubtable<'_>> {
+        let slot = self.slots.get(position)?;
+        let entry = match slot.get() {
+            Some(entry) => entry,
+            None => slot.get_or_init(|| {
+                let yoke = Yoke::try_attach_to_cart(self.tables.clone(), |tables| {
+                    build::build_single_lytx_subtable(
+                        tables,
+                        self.is_subst,
+                        self.is_reversed,
+                        self.use_class_defs,
+                        self.subtable_start,
+                        position,
+                        &self.budget,
+                    )
+                })
+                .ok()
+                .map(Yoke::erase_arc_cart)?;
+                Some(Box::new(yoke))
+            }),
+        };
+        entry.as_deref().map(Yoke::get)
+    }
 }
 
 /// Applies the subtables of a lookup until one applies.
@@ -186,14 +273,40 @@ impl CachedLookup<'_> {
 
     pub fn would_apply(&self, ctx: &WouldApplyContext) -> Option<bool> {
         let glyph = ctx.glyphs[0].into();
-        if !self.digest.may_have(glyph) || !ctx.charge(1 + self.subtables.len()) {
+        let len = match &self.subtables {
+            CachedSubtables::Eager(v) => v.len(),
+            CachedSubtables::Lazy { lazy, .. } => usize::from(lazy.subtable_count),
+        };
+        if !self.digest.may_have(glyph) || !ctx.charge(1 + len) {
             return Some(false);
         }
-        for subtable in &self.subtables {
-            if subtable.digest.may_have(glyph)
-                && subtable.kind.would_apply(ctx, &subtable.coverage) == Some(true)
-            {
-                return Some(true);
+        match &self.subtables {
+            CachedSubtables::Eager(subtables) => {
+                for subtable in subtables {
+                    if subtable.digest.may_have(glyph)
+                        && subtable.kind.would_apply(ctx, &subtable.coverage) == Some(true)
+                    {
+                        return Some(true);
+                    }
+                }
+            }
+            CachedSubtables::Lazy { lytx, lazy } => {
+                for pos in 0..usize::from(lazy.subtable_count) {
+                    let Some(digest) =
+                        lytx.subtable_digest(lazy.is_subst, lazy.subtable_start + pos as u32)
+                    else {
+                        continue;
+                    };
+                    if !SetDigest::may_have_masks(digest, glyph) {
+                        continue;
+                    }
+                    let Some(subtable) = lazy.get_or_build(pos) else {
+                        continue;
+                    };
+                    if subtable.kind.would_apply(ctx, &subtable.coverage) == Some(true) {
+                        return Some(true);
+                    }
+                }
             }
         }
         None
@@ -208,7 +321,10 @@ fn walk_single(
     use_hot_subtable_cache: bool,
 ) -> Option<()> {
     let glyph = ctx.buffer.cur(0)?.glyph_id;
-    let subtable = lookup.subtables.first()?;
+    let CachedSubtables::Eager(subtables) = &lookup.subtables else {
+        return None;
+    };
+    let subtable = subtables.first()?;
     let index = subtable.coverage_index(glyph)?;
     let is_cached = use_hot_subtable_cache && lookup.hot_subtable == Some(0);
     subtable.fns.apply[is_cached as usize](subtable, ctx, index)
@@ -221,7 +337,10 @@ fn walk_each(
     use_hot_subtable_cache: bool,
 ) -> Option<()> {
     let glyph = ctx.buffer.cur(0)?.glyph_id;
-    for (position, subtable) in lookup.subtables.iter().enumerate() {
+    let CachedSubtables::Eager(subtables) = &lookup.subtables else {
+        return None;
+    };
+    for (position, subtable) in subtables.iter().enumerate() {
         if !subtable.digest.may_have(glyph) {
             continue;
         }
@@ -243,11 +362,87 @@ fn walk_each(
 /// of the pair at most once for all of them.
 fn walk_sharing_second_glyph(lookup: &CachedLookup, ctx: &mut ApplyContext, _: bool) -> Option<()> {
     let glyph = ctx.buffer.cur(0)?.glyph_id;
+    let CachedSubtables::Eager(subtables) = &lookup.subtables else {
+        return None;
+    };
     let mut second = SecondGlyph::Unknown;
-    for subtable in &lookup.subtables {
+    for subtable in subtables {
         if !subtable.digest.may_have(glyph) {
             continue;
         }
+        let Some(index) = subtable.coverage_index(glyph) else {
+            continue;
+        };
+        if (subtable.apply_sharing)(subtable, ctx, index, &mut second).is_some() {
+            return Some(());
+        }
+    }
+    None
+}
+
+/// Applies lazily materialized subtables in turn, gated by zero-copy `LYTX`
+/// subtable `SetDigest`s before any subtable parsing or heap allocation.
+fn walk_lazy_each(
+    lookup: &CachedLookup,
+    ctx: &mut ApplyContext,
+    use_hot_subtable_cache: bool,
+) -> Option<()> {
+    let glyph = ctx.buffer.cur(0)?.glyph_id;
+    let CachedSubtables::Lazy { lytx, lazy } = &lookup.subtables else {
+        return None;
+    };
+    let count = usize::from(lazy.subtable_count);
+    for position in 0..count {
+        let Some(digest) =
+            lytx.subtable_digest(lazy.is_subst, lazy.subtable_start + position as u32)
+        else {
+            continue;
+        };
+        if !SetDigest::may_have_masks(digest, glyph) {
+            continue;
+        }
+        let Some(subtable) = lazy.get_or_build(position) else {
+            continue;
+        };
+        let Some(index) = subtable.coverage_index(glyph) else {
+            continue;
+        };
+        let is_cached = use_hot_subtable_cache && lookup.hot_subtable == Some(position);
+        if subtable.fns.apply[is_cached as usize](subtable, ctx, index).is_some() {
+            return Some(());
+        }
+        if !ctx.buffer.successful {
+            return None;
+        }
+    }
+    None
+}
+
+/// Applies lazily materialized pair-adjustment subtables, sharing the second
+/// glyph lookup across subtables while gating on zero-copy `LYTX` digests.
+fn walk_lazy_sharing_second_glyph(
+    lookup: &CachedLookup,
+    ctx: &mut ApplyContext,
+    _: bool,
+) -> Option<()> {
+    let glyph = ctx.buffer.cur(0)?.glyph_id;
+    let CachedSubtables::Lazy { lytx, lazy } = &lookup.subtables else {
+        return None;
+    };
+    let mut second = SecondGlyph::Unknown;
+    let count = usize::from(lazy.subtable_count);
+    for position in 0..count {
+        let Some(digest) =
+            lytx.subtable_digest(lazy.is_subst, lazy.subtable_start + position as u32)
+        else {
+            continue;
+        };
+        if !SetDigest::may_have_masks(digest, glyph) {
+            continue;
+        }
+        let Some(subtable) = lazy.get_or_build(position) else {
+            continue;
+        };
         let Some(index) = subtable.coverage_index(glyph) else {
             continue;
         };
@@ -267,6 +462,7 @@ enum CoverageCache {
 }
 
 /// A parsed subtable and the functions that apply it.
+#[derive(Yokeable)]
 pub(crate) struct CachedSubtable<'a> {
     kind: CachedSubtableKind<'a>,
     /// The glyphs the subtable may apply to.

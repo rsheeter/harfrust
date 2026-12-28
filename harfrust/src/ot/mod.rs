@@ -3,13 +3,14 @@ use self::layout::LayoutTableKind;
 use super::buffer::GlyphPropsFlags;
 use super::{set_digest::SetDigest, tag::TagExt};
 use crate::budget::{Budget, Exhausted};
-use crate::Tag;
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use crate::once::Once;
+use crate::{LayoutAccelMode, Tag};
+use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
 use lookup::{CachedLookup, ClassDef, Coverage, LookupCache};
 use read_fonts::model::Tables;
 use read_fonts::{
     tables::{
-        gdef::Gdef,
+        gdef::{Gdef, MarkGlyphSets},
         gpos::{AnchorTable, DeviceOrVariationIndex, Gpos},
         gsub::{FeatureList, FeatureVariations, Gsub, ScriptList},
         layout::{
@@ -17,6 +18,7 @@ use read_fonts::{
             LookupVariationRecord, LookupVariations, Script as LayoutScript,
             SelectedFeatureVariations,
         },
+        lytx::Lytx,
         varc::CoverageTable,
         variations::{DeltaSetIndex, ItemVariationStore},
     },
@@ -56,7 +58,7 @@ pub(crate) mod lookup_flags {
 pub struct OtCache {
     pub gsub: LookupCache,
     pub gpos: LookupCache,
-    pub gdef_glyph_props_cache: MappingCache,
+    pub gdef_glyph_props_cache: Once<Box<MappingCache>>,
     tables: Option<Yoke<CachedTables<'static>, Arc<Tables>>>,
     pub(crate) has_gdef: bool,
     pub(crate) gsub_len: u32,
@@ -216,7 +218,7 @@ impl OtCache {
             // A missing table has no lookups.
             gsub: LookupCache::new(tables.clone(), true, budget.clone()),
             gpos: LookupCache::new(tables, false, budget.clone()),
-            gdef_glyph_props_cache: MappingCache::new(),
+            gdef_glyph_props_cache: Once::new(),
             has_gdef: parsed.is_some_and(|cached| cached.has_gdef),
             gsub_len: parsed.map_or(0, |cached| cached.gsub_len),
             gdef_len: parsed.map_or(0, |cached| cached.gdef_len),
@@ -231,6 +233,7 @@ pub(crate) struct CachedTables<'a> {
     gsub: Option<Gsub<'a>>,
     gpos: Option<Gpos<'a>>,
     gdef: CachedGdef<'a>,
+    lytx: Option<Lytx<'a>>,
     /// Whether GDEF is used: present, and not one of the known broken ones.
     has_gdef: bool,
     gsub_len: u32,
@@ -254,6 +257,7 @@ impl<'a> CachedTables<'a> {
         gsub: None,
         gpos: None,
         gdef: CachedGdef::EMPTY,
+        lytx: None,
         has_gdef: false,
         gsub_len: 0,
         gdef_len: 0,
@@ -263,16 +267,21 @@ impl<'a> CachedTables<'a> {
         let gsub = tables.gsub().ok();
         let gpos = tables.gpos().ok();
         let gdef = tables.gdef().ok();
+        let lytx = tables.lytx().ok();
         let len = |data: Option<FontData>| data.map_or(0, |data| data.len() as u32);
         let gsub_len = len(gsub.as_ref().map(|table| table.offset_data()));
         let gpos_len = len(gpos.as_ref().map(|table| table.offset_data()));
         let gdef_len = len(gdef.as_ref().map(|table| table.offset_data()));
         let gdef = gdef.filter(|_| !is_gdef_blocklisted(gdef_len, gsub_len, gpos_len));
+        let skip_eager_mark_sets = lytx.as_ref().is_some_and(Lytx::has_gdef_mark_sets);
         Self {
             gsub,
             gpos,
             has_gdef: gdef.is_some(),
-            gdef: gdef.map_or(CachedGdef::EMPTY, |gdef| CachedGdef::new(&gdef, budget)),
+            gdef: gdef.map_or(CachedGdef::EMPTY, |gdef| {
+                CachedGdef::new(&gdef, skip_eager_mark_sets, budget)
+            }),
+            lytx,
             gsub_len,
             gdef_len,
         }
@@ -285,6 +294,7 @@ pub(crate) struct CachedGdef<'a> {
     classes: ClassDef<'a>,
     mark_classes: ClassDef<'a>,
     mark_sets: Vec<MarkSet<'a>>,
+    mark_glyph_sets: Option<MarkGlyphSets<'a>>,
     var_store: Option<ItemVariationStore<'a>>,
 }
 
@@ -293,13 +303,18 @@ impl<'a> CachedGdef<'a> {
         classes: ClassDef::None,
         mark_classes: ClassDef::None,
         mark_sets: Vec::new(),
+        mark_glyph_sets: None,
         var_store: None,
     };
 
-    fn new(gdef: &Gdef<'a>, budget: &Budget) -> Self {
+    fn new(gdef: &Gdef<'a>, skip_eager_mark_sets: bool, budget: &Budget) -> Self {
         let class_def = |table: Option<Result<_, _>>| table.map_or(ClassDef::None, ClassDef::new);
+        let mark_glyph_sets = gdef.mark_glyph_sets_def().and_then(Result::ok);
         let build_mark_sets = || -> Result<Vec<MarkSet<'a>>, Exhausted> {
-            let Some(sets) = gdef.mark_glyph_sets_def().and_then(Result::ok) else {
+            if skip_eager_mark_sets {
+                return Ok(Vec::new());
+            }
+            let Some(sets) = &mark_glyph_sets else {
                 return Ok(Vec::new());
             };
             let coverages = sets.coverages();
@@ -317,8 +332,20 @@ impl<'a> CachedGdef<'a> {
             classes: class_def(gdef.glyph_class_def()),
             mark_classes: class_def(gdef.mark_attach_class_def()),
             mark_sets,
+            mark_glyph_sets,
             var_store: gdef.item_var_store().and_then(Result::ok),
         }
+    }
+
+    #[inline(never)]
+    fn fallback_mark_set_covers(&self, set_index: u16, glyph_id: u32) -> bool {
+        let Some(sets) = &self.mark_glyph_sets else {
+            return false;
+        };
+        let Ok(cov) = sets.coverages().get(usize::from(set_index)) else {
+            return false;
+        };
+        Coverage::new(Ok(cov)).covers(GlyphId::new(glyph_id))
     }
 }
 
@@ -352,28 +379,38 @@ impl<'a> MarkSet<'a> {
 #[derive(Clone)]
 pub struct GsubTable<'a> {
     pub lookups: &'a LookupCache,
+    pub mode: LayoutAccelMode,
 }
 
 impl layout::LayoutTable for GsubTable<'_> {
     const KIND: LayoutTableKind = LayoutTableKind::Gsub;
     const IN_PLACE: bool = false;
 
+    fn get_if_cached(&self, index: u16) -> Option<Option<&CachedLookup<'_>>> {
+        self.lookups.get_if_cached(index)
+    }
+
     fn get_lookup(&self, index: u16) -> Option<&CachedLookup<'_>> {
-        self.lookups.get(index)
+        self.lookups.get_with_mode(index, self.mode)
     }
 }
 
 #[derive(Clone)]
 pub struct GposTable<'a> {
     pub lookups: &'a LookupCache,
+    pub mode: LayoutAccelMode,
 }
 
 impl layout::LayoutTable for GposTable<'_> {
     const KIND: LayoutTableKind = LayoutTableKind::Gpos;
     const IN_PLACE: bool = true;
 
+    fn get_if_cached(&self, index: u16) -> Option<Option<&CachedLookup<'_>>> {
+        self.lookups.get_if_cached(index)
+    }
+
     fn get_lookup(&self, index: u16) -> Option<&CachedLookup<'_>> {
-        self.lookups.get(index)
+        self.lookups.get_with_mode(index, self.mode)
     }
 }
 
@@ -389,12 +426,13 @@ pub struct OtData<'a> {
     /// Whether a layout table has lookup variations, which plans then
     /// resolve per feature at `coords`.
     pub has_lookup_variations: bool,
+    pub(crate) layout_accel_mode: LayoutAccelMode,
 }
 
 static EMPTY_OT_CACHE: OtCache = OtCache {
     gsub: LookupCache::EMPTY,
     gpos: LookupCache::EMPTY,
-    gdef_glyph_props_cache: MappingCache::empty(),
+    gdef_glyph_props_cache: Once::new(),
     tables: None,
     has_gdef: false,
     gsub_len: 0,
@@ -409,6 +447,7 @@ pub(crate) static EMPTY_OT_DATA: OtData<'static> = OtData {
     coords: &[],
     feature_variations: [None; 2],
     has_lookup_variations: false,
+    layout_accel_mode: LayoutAccelMode::Auto,
 };
 
 impl<'a> OtData<'a> {
@@ -429,18 +468,37 @@ impl<'a> OtData<'a> {
             coords,
             feature_variations: [variations.gsub, variations.gpos],
             has_lookup_variations: variations.has_lookup_variations,
+            layout_accel_mode: LayoutAccelMode::Auto,
         }
+    }
+
+    pub(crate) fn set_layout_accel_mode(&mut self, mode: LayoutAccelMode) {
+        self.layout_accel_mode = mode;
+    }
+
+    pub(crate) fn layout_accel_mode(&self) -> LayoutAccelMode {
+        self.layout_accel_mode
+    }
+
+    #[inline(always)]
+    pub(crate) fn lytx(&self) -> Option<&'a Lytx<'a>> {
+        if self.layout_accel_mode == LayoutAccelMode::Baseline {
+            return None;
+        }
+        self.tables.lytx.as_ref()
     }
 
     pub fn gsub(&self) -> Option<GsubTable<'a>> {
         self.tables.gsub.is_some().then_some(GsubTable {
             lookups: &self.cache.gsub,
+            mode: self.layout_accel_mode,
         })
     }
 
     pub fn gpos(&self) -> Option<GposTable<'a>> {
         self.tables.gpos.is_some().then_some(GposTable {
             lookups: &self.cache.gpos,
+            mode: self.layout_accel_mode,
         })
     }
 
@@ -460,6 +518,11 @@ impl<'a> OtData<'a> {
     }
 
     pub fn has_glyph_classes(&self) -> bool {
+        if let Some(lytx) = self.lytx() {
+            if lytx.has_gdef() {
+                return lytx.has_gdef_glyph_classes();
+            }
+        }
         !self.tables.gdef.classes.is_none()
     }
 
@@ -475,7 +538,17 @@ impl<'a> OtData<'a> {
     pub(crate) fn glyph_props(&self, glyph: GlyphId) -> u16 {
         let glyph = glyph.to_u32();
 
-        if let Some(props) = self.cache.gdef_glyph_props_cache.get(glyph) {
+        if let Some(lytx) = self.lytx() {
+            if lytx.has_gdef_props() {
+                return lytx.gdef_glyph_props(glyph);
+            }
+        }
+
+        let cache = self
+            .cache
+            .gdef_glyph_props_cache
+            .get_or_init(|| Box::new(MappingCache::new()));
+        if let Some(props) = cache.get(glyph) {
             return props as u16;
         }
 
@@ -489,22 +562,39 @@ impl<'a> OtData<'a> {
             _ => 0,
         };
 
-        self.cache.gdef_glyph_props_cache.set(glyph, props as u32);
+        cache.set(glyph, props as u32);
 
         props
     }
 
     #[inline(always)]
     pub fn is_mark_glyph(&self, glyph_id: u32, set_index: u16) -> bool {
-        self.tables
-            .gdef
-            .mark_sets
-            .get(set_index as usize)
-            .is_some_and(|set| {
-                set.bitmap
-                    .covers(glyph_id)
-                    .unwrap_or_else(|| set.covers(glyph_id))
-            })
+        if let Some(lytx) = self.lytx() {
+            if lytx.has_gdef_mark_sets() {
+                return match lytx.mark_set_covers(set_index, glyph_id) {
+                    Some(b) => b,
+                    None => self
+                        .tables
+                        .gdef
+                        .fallback_mark_set_covers(set_index, glyph_id),
+                };
+            }
+        }
+        if !self.tables.gdef.mark_sets.is_empty() {
+            self.tables
+                .gdef
+                .mark_sets
+                .get(set_index as usize)
+                .is_some_and(|set| {
+                    set.bitmap
+                        .covers(glyph_id)
+                        .unwrap_or_else(|| set.covers(glyph_id))
+                })
+        } else {
+            self.tables
+                .gdef
+                .fallback_mark_set_covers(set_index, glyph_id)
+        }
     }
 
     pub fn lookup(
@@ -514,9 +604,13 @@ impl<'a> OtData<'a> {
     ) -> Option<&'a CachedLookup<'a>> {
         // A missing table has no lookups.
         if table_index == LayoutTableKind::Gsub {
-            self.cache.gsub.get(lookup_index)
+            self.cache
+                .gsub
+                .get_with_mode(lookup_index, self.layout_accel_mode)
         } else {
-            self.cache.gpos.get(lookup_index)
+            self.cache
+                .gpos
+                .get_with_mode(lookup_index, self.layout_accel_mode)
         }
     }
 
@@ -946,14 +1040,164 @@ mod tests {
         let words: [u16; 16] = [1, 2, 0, 0, 0, 0, 14, 1, 2, 0, 12, 0, 12, 1, 1, 42];
         let data: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
         let gdef = Gdef::read(FontData::new(&data)).unwrap();
-        let cache = CachedGdef::new(&gdef, &Budget::new(4, 1024));
+        let cache = CachedGdef::new(&gdef, false, &Budget::new(4, 1024));
         assert_eq!(cache.mark_sets.len(), 2);
         assert!(cache.mark_sets.iter().all(|set| set.covers(42)));
 
         // Exhaustion while building the second set must discard the first.
-        let cache = CachedGdef::new(&gdef, &Budget::new(3, 1024));
+        let cache = CachedGdef::new(&gdef, false, &Budget::new(3, 1024));
         assert!(cache.mark_sets.is_empty());
-        let cache = CachedGdef::new(&gdef, &Budget::new(4, 0));
+        let cache = CachedGdef::new(&gdef, false, &Budget::new(4, 0));
         assert!(cache.mark_sets.is_empty());
+    }
+
+    #[cfg(feature = "std")]
+    fn inject_sfnt_table(font_bytes: &[u8], tag: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        use read_fonts::FontRef;
+        let font_ref = FontRef::new(font_bytes).unwrap();
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = font_ref
+            .table_directory
+            .table_records()
+            .iter()
+            .filter(|r| r.tag().into_bytes() != tag)
+            .map(|r| {
+                let data = font_ref.data_for_tag(r.tag()).unwrap().as_bytes().to_vec();
+                (r.tag().into_bytes(), data)
+            })
+            .collect();
+        tables.push((tag, payload.to_vec()));
+        tables.sort_by_key(|(t, _)| *t);
+
+        let num_tables = tables.len() as u16;
+        let mut search_range = 16u16;
+        let mut entry_selector = 0u16;
+        while search_range * 2 <= num_tables * 16 {
+            search_range *= 2;
+            entry_selector += 1;
+        }
+        let range_shift = num_tables * 16 - search_range;
+
+        let header_len = 12 + tables.len() * 16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&font_bytes[0..4]); // sfntVersion
+        out.extend_from_slice(&num_tables.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        out.resize(header_len, 0);
+
+        let mut dir_pos = 12;
+        for (t, data) in tables {
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            let offset = out.len() as u32;
+            let len = data.len() as u32;
+            let checksum = read_fonts::tables::compute_checksum(&data);
+            out[dir_pos..dir_pos + 4].copy_from_slice(&t);
+            out[dir_pos + 4..dir_pos + 8].copy_from_slice(&checksum.to_be_bytes());
+            out[dir_pos + 8..dir_pos + 12].copy_from_slice(&offset.to_be_bytes());
+            out[dir_pos + 12..dir_pos + 16].copy_from_slice(&len.to_be_bytes());
+            dir_pos += 16;
+            out.extend_from_slice(&data);
+        }
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[cfg(feature = "std")]
+    fn shape_snapshot(font_bytes: &[u8], mode: LayoutAccelMode, text: &str) -> Vec<(u32, u32, i32, i32, i32, i32)> {
+        let font = crate::Font::new(font_bytes.to_vec(), 0).unwrap();
+        let shaper = crate::ShaperFont::new(&font).with_layout_accel_mode(mode);
+        let mut buf = crate::Buffer::new();
+        buf.push_str(text);
+        buf.guess_segment_properties();
+        crate::shape(&shaper, &mut buf, crate::ShapeOptions::default()).unwrap();
+        buf.glyph_infos()
+            .iter()
+            .zip(buf.glyph_positions())
+            .map(|(i, p)| {
+                (
+                    i.glyph_id,
+                    i.cluster,
+                    p.x_advance,
+                    p.y_advance,
+                    p.x_offset,
+                    p.y_offset,
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn lytx_malformed_table_falls_back_cleanly_and_modes_match() {
+        let base_bytes =
+            include_bytes!("../../tests/fonts/rb_custom/PT_Sans-Caption-Web-Regular.ttf");
+        let text = "AVATAR Waveoffice fi fl 12345";
+        let expected = shape_snapshot(base_bytes, LayoutAccelMode::Baseline, text);
+        assert!(!expected.is_empty());
+
+        // Malformed LYTX table (bad magic / truncated) must be rejected cleanly and fall back.
+        let bad_lytx = vec![0xDE, 0xAD, 0xBE, 0xEF, 0, 1, 0, 0];
+        let bad_font = inject_sfnt_table(base_bytes, *b"LYTX", &bad_lytx);
+        for mode in [
+            LayoutAccelMode::Auto,
+            LayoutAccelMode::Baseline,
+            LayoutAccelMode::LytxDigestsAndGdef,
+            LayoutAccelMode::LytxFull,
+        ] {
+            let actual = shape_snapshot(&bad_font, mode, text);
+            assert_eq!(actual, expected, "mismatch for malformed LYTX in mode {mode:?}");
+        }
+
+        // Valid minimal LYTX table with baked GDEF props must parse cleanly and match Baseline.
+        let base_font = crate::Font::new(base_bytes.to_vec(), 0).unwrap();
+        let base_shaper = crate::ShaperFont::new(&base_font);
+        let num_glyphs = u32::from(base_font.tables().maxp().unwrap().num_glyphs());
+        let mut props = Vec::with_capacity(num_glyphs as usize);
+        for gid in 0..num_glyphs {
+            props.push(base_shaper.layout().ot.glyph_props(GlyphId::new(gid)));
+        }
+        while props.last() == Some(&0) {
+            props.pop();
+        }
+        let mut lytx_bytes = vec![0u8; read_fonts::tables::lytx::LYTX_HEADER_LEN];
+        let gdef_props_off = lytx_bytes.len() as u32;
+        lytx_bytes.extend_from_slice(&(props.len() as u32).to_le_bytes());
+        lytx_bytes.extend_from_slice(&0u32.to_le_bytes());
+        for p in &props {
+            lytx_bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        while lytx_bytes.len() % 8 != 0 {
+            lytx_bytes.push(0);
+        }
+        lytx_bytes[0..4].copy_from_slice(&read_fonts::tables::lytx::LYTX_MAGIC.to_le_bytes());
+        lytx_bytes[4..6].copy_from_slice(&read_fonts::tables::lytx::LYTX_VERSION.to_le_bytes());
+        lytx_bytes[6..8]
+            .copy_from_slice(&read_fonts::tables::lytx::LYTX_FLAG_HAS_GDEF.to_le_bytes());
+        lytx_bytes[8..12].copy_from_slice(&num_glyphs.to_le_bytes());
+        lytx_bytes[12..16].copy_from_slice(&gdef_props_off.to_le_bytes());
+        let gdef_flags = if base_shaper.layout().ot.has_glyph_classes() {
+            read_fonts::tables::lytx::LYTX_GDEF_FLAG_HAS_GLYPH_CLASSES
+        } else {
+            0
+        };
+        lytx_bytes[32..36].copy_from_slice(&gdef_flags.to_le_bytes());
+
+        let lytx_font = inject_sfnt_table(base_bytes, *b"LYTX", &lytx_bytes);
+        let parsed = crate::Font::new(lytx_font.clone(), 0).unwrap();
+        assert!(parsed.tables().lytx().is_ok());
+        for mode in [
+            LayoutAccelMode::Auto,
+            LayoutAccelMode::Baseline,
+            LayoutAccelMode::LytxDigestsAndGdef,
+            LayoutAccelMode::LytxFull,
+        ] {
+            let actual = shape_snapshot(&lytx_font, mode, text);
+            assert_eq!(actual, expected, "mismatch for valid LYTX in mode {mode:?}");
+        }
     }
 }

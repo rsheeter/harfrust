@@ -316,14 +316,17 @@ struct ChainClassCaches {
 impl<'a> ChainContext2<'a> {
     pub fn new(
         table: &ChainedSequenceContextFormat2<'a>,
+        baked_backtrack: Option<ClassDef<'a>>,
+        baked_input: Option<ClassDef<'a>>,
+        baked_lookahead: Option<ClassDef<'a>>,
         with_caches: bool,
         budget: &Budget,
     ) -> Result<Self, Exhausted> {
         let range = table.chained_class_seq_rule_set_offsets_byte_range();
         Self::from_parts(
-            ClassDef::new(table.backtrack_class_def()),
-            ClassDef::new(table.input_class_def()),
-            ClassDef::new(table.lookahead_class_def()),
+            baked_backtrack.unwrap_or_else(|| ClassDef::new(table.backtrack_class_def())),
+            baked_input.unwrap_or_else(|| ClassDef::new(table.input_class_def())),
+            baked_lookahead.unwrap_or_else(|| ClassDef::new(table.lookahead_class_def())),
             RuleSets::new(table.offset_data(), range, NARROW.into()),
             RuleLayout::new(true, NARROW),
             with_caches,
@@ -333,14 +336,17 @@ impl<'a> ChainContext2<'a> {
 
     pub fn new_wide(
         table: &ChainedSequenceContextFormat5<'a>,
+        baked_backtrack: Option<ClassDef<'a>>,
+        baked_input: Option<ClassDef<'a>>,
+        baked_lookahead: Option<ClassDef<'a>>,
         with_caches: bool,
         budget: &Budget,
     ) -> Result<Self, Exhausted> {
         let range = table.chained_class_seq_rule_set_offsets_byte_range();
         Self::from_parts(
-            ClassDef::new(table.backtrack_class_def()),
-            ClassDef::new(table.input_class_def()),
-            ClassDef::new(table.lookahead_class_def()),
+            baked_backtrack.unwrap_or_else(|| ClassDef::new(table.backtrack_class_def())),
+            baked_input.unwrap_or_else(|| ClassDef::new(table.input_class_def())),
+            baked_lookahead.unwrap_or_else(|| ClassDef::new(table.lookahead_class_def())),
             RuleSets::new(table.offset_data(), range, WIDE.into()),
             RuleLayout::new(true, WIDE),
             with_caches,
@@ -350,13 +356,14 @@ impl<'a> ChainContext2<'a> {
 
     pub fn from_plain(
         table: &SequenceContextFormat2<'a>,
+        baked_input: Option<ClassDef<'a>>,
         with_caches: bool,
         budget: &Budget,
     ) -> Result<Self, Exhausted> {
         let range = table.class_seq_rule_set_offsets_byte_range();
         Self::from_parts(
             ClassDef::None,
-            ClassDef::new(table.class_def()),
+            baked_input.unwrap_or_else(|| ClassDef::new(table.class_def())),
             ClassDef::None,
             RuleSets::new(table.offset_data(), range, NARROW.into()),
             RuleLayout::new(false, NARROW),
@@ -367,13 +374,14 @@ impl<'a> ChainContext2<'a> {
 
     pub fn from_plain_wide(
         table: &SequenceContextFormat5<'a>,
+        baked_input: Option<ClassDef<'a>>,
         with_caches: bool,
         budget: &Budget,
     ) -> Result<Self, Exhausted> {
         let range = table.class_seq_rule_set_offsets_byte_range();
         Self::from_parts(
             ClassDef::None,
-            ClassDef::new(table.class_def()),
+            baked_input.unwrap_or_else(|| ClassDef::new(table.class_def())),
             ClassDef::None,
             RuleSets::new(table.offset_data(), range, WIDE.into()),
             RuleLayout::new(false, WIDE),
@@ -391,14 +399,15 @@ impl<'a> ChainContext2<'a> {
         with_caches: bool,
         budget: &Budget,
     ) -> Result<Self, Exhausted> {
-        if with_caches {
+        let need_caches = with_caches && (!input.is_flat() || !lookahead.is_flat());
+        if need_caches {
             budget.alloc::<ChainClassCaches>(1)?;
         }
         Ok(Self {
             backtrack,
             input,
             lookahead,
-            class_caches: with_caches.then(|| {
+            class_caches: need_caches.then(|| {
                 Box::new(ChainClassCaches {
                     input: MappingCache::new(),
                     lookahead: MappingCache::new(),
@@ -418,6 +427,9 @@ impl<'a> ChainContext2<'a> {
     /// `class_cache` is set.
     #[inline(always)]
     fn input_class(&self, info: &mut GlyphInfo, class_cache: bool) -> u32 {
+        if let Some(c) = self.input.get_flat(info.as_glyph()) {
+            return c;
+        }
         let class_of = |gid| self.input.get(gid);
         if !class_cache {
             self.mapped_input_class(info.as_glyph())
@@ -431,6 +443,9 @@ impl<'a> ChainContext2<'a> {
 
     #[inline(always)]
     fn lookahead_class(&self, info: &mut GlyphInfo, class_cache: bool) -> u32 {
+        if let Some(c) = self.lookahead.get_flat(info.as_glyph()) {
+            return c;
+        }
         if class_cache {
             SyllableSlot::LOW.class(&|gid| self.lookahead.get(gid), info)
         } else {

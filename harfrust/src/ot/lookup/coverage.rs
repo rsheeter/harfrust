@@ -10,6 +10,7 @@ use core::cmp::Ordering;
 use read_fonts::tables::layout::{
     self, ClassRangeRecord, ClassRangeRecord2, CoverageTable, RangeRecord, RangeRecord2,
 };
+use read_fonts::tables::lytx::BakedClassDef;
 use read_fonts::types::{BigEndian, GlyphId, GlyphId16, GlyphId24, Uint24};
 use read_fonts::{FontRead, ReadError};
 
@@ -271,9 +272,59 @@ pub(crate) enum ClassDef<'a> {
     },
     /// Sorted 24-bit glyph ranges.
     Ranges24(&'a [ClassRangeRecord2]),
+    /// Zero-copy flat `u8` class array from `LYTX`.
+    Flat8 {
+        start: u16,
+        classes: &'a [u8],
+    },
+    /// Zero-copy flat little-endian `u16` class array from `LYTX`.
+    Flat16 {
+        start: u16,
+        bytes: &'a [u8],
+    },
 }
 
 impl<'a> ClassDef<'a> {
+    pub fn from_baked(baked: BakedClassDef<'a>) -> Self {
+        match baked {
+            BakedClassDef::Flat8 { start_gid, classes } => Self::Flat8 {
+                start: start_gid,
+                classes,
+            },
+            BakedClassDef::Flat16 { start_gid, bytes } => Self::Flat16 {
+                start: start_gid,
+                bytes,
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_flat(&self) -> bool {
+        matches!(self, Self::None | Self::Flat8 { .. } | Self::Flat16 { .. })
+    }
+
+    #[inline(always)]
+    pub fn get_flat(&self, gid: impl Into<GlyphId>) -> Option<u32> {
+        let gid = gid.into().to_u32();
+        match self {
+            Self::Flat8 { start, classes } => Some(
+                gid.checked_sub(u32::from(*start))
+                    .and_then(|index| classes.get(index as usize))
+                    .map_or(0, |&c| u32::from(c)),
+            ),
+            Self::Flat16 { start, bytes } => Some(
+                gid.checked_sub(u32::from(*start))
+                    .and_then(|index| {
+                        let off = (index as usize) * 2;
+                        let b = bytes.get(off..off + 2)?;
+                        Some(u32::from(u16::from_le_bytes([b[0], b[1]])))
+                    })
+                    .unwrap_or(0),
+            ),
+            _ => None,
+        }
+    }
+
     pub fn new(table: Result<layout::ClassDef<'a>, ReadError>) -> Self {
         match table {
             Ok(layout::ClassDef::Format1(table)) => Self::Array {
@@ -310,6 +361,20 @@ impl<'a> ClassDef<'a> {
                 .and_then(|gid| find_range(ranges, gid, |r| (r.start_glyph_id(), r.end_glyph_id())))
                 .map_or(0, |range| range.class().into()),
             Self::Array24 { .. } | Self::Ranges24(_) => self.get_wide(gid),
+            Self::Flat8 { start, classes } => gid
+                .to_u32()
+                .checked_sub(u32::from(*start))
+                .and_then(|index| classes.get(index as usize))
+                .map_or(0, |&c| u32::from(c)),
+            Self::Flat16 { start, bytes } => gid
+                .to_u32()
+                .checked_sub(u32::from(*start))
+                .and_then(|index| {
+                    let off = (index as usize) * 2;
+                    let b = bytes.get(off..off + 2)?;
+                    Some(u32::from(u16::from_le_bytes([b[0], b[1]])))
+                })
+                .unwrap_or(0),
         }
     }
 
@@ -328,7 +393,10 @@ impl<'a> ClassDef<'a> {
         let bits = |len: usize| u32::BITS - (len as u32).leading_zeros();
         match self {
             Self::None => 0,
-            Self::Array { .. } | Self::Array24 { .. } => 1,
+            Self::Array { .. }
+            | Self::Array24 { .. }
+            | Self::Flat8 { .. }
+            | Self::Flat16 { .. } => 1,
             Self::Ranges(ranges) => bits(ranges.len()),
             Self::Ranges24(ranges) => bits(ranges.len()),
         }
@@ -394,6 +462,25 @@ impl<'a> ClassDef<'a> {
                         {
                             digest.add(glyph);
                         }
+                    }
+                }
+            }
+            Self::Flat8 { start, classes } => {
+                budget.work(classes.len())?;
+                for (index, &value) in classes.iter().enumerate() {
+                    if u32::from(value) == class {
+                        digest.add(u32::from(start.saturating_add(index as u16)));
+                    }
+                }
+            }
+            Self::Flat16 { start, bytes } => {
+                let len = bytes.len() / 2;
+                budget.work(len)?;
+                for index in 0..len {
+                    let off = index * 2;
+                    let value = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                    if u32::from(value) == class {
+                        digest.add(u32::from(start.saturating_add(index as u16)));
                     }
                 }
             }

@@ -25,6 +25,37 @@ impl SetDigest {
         Self { masks: [0; N] }
     }
 
+    #[inline(always)]
+    pub const fn from_masks(masks: [DigestMask; N]) -> Self {
+        Self { masks }
+    }
+
+    #[inline(always)]
+    pub const fn may_have_masks(masks: [DigestMask; N], g: u32) -> bool {
+        let mut i = 0;
+        while i < N {
+            let shift = HB_SET_DIGEST_SHIFTS[i];
+            let bit = (g >> shift) & MB1;
+            if masks[i] & (ONE << bit) == 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub const fn may_intersect_masks(masks: [DigestMask; N], other: &Self) -> bool {
+        let mut i = 0;
+        while i < N {
+            if masks[i] & other.masks[i] == 0 {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     pub fn from_coverage(coverage: &CoverageTable) -> Self {
         let mut digest = Self::new();
         digest.add_coverage(coverage);

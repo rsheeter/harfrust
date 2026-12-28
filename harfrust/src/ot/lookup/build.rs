@@ -1,14 +1,16 @@
 //! Reading a lookup and deriving the data its subtables apply with.
 
-use super::coverage::Coverage;
+use super::coverage::{ClassDef, Coverage};
 use super::{
     context, gpos, gsub, BinaryCache, CachedLookup, CachedSubtable, CachedSubtableKind,
-    CoverageCache, IntoKind, KindFns, SubtableDigests,
+    CachedSubtables, CoverageCache, IntoKind, KindFns, LazySubtables, SubtableDigests,
 };
 use crate::budget::{Budget, Exhausted};
+use crate::once::Once;
 use crate::ot::apply::MappingCache;
 use crate::set_digest::SetDigest;
-use alloc::{boxed::Box, vec::Vec};
+use crate::LayoutAccelMode;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use read_fonts::model::Tables;
 use read_fonts::tables::{
     gpos::{CursivePos, MarkBasePos, MarkLigPos, MarkMarkPos, PairPos, SinglePos},
@@ -20,11 +22,16 @@ use read_fonts::tables::{
         ChainedSequenceContext, CoverageTable, Lookup, LookupFlag, SelectedLookupList,
         SequenceContext,
     },
+    lytx::Lytx,
 };
 use read_fonts::{FontData, FontRead, ReadError, TableProvider};
 
 /// Subtables past this many in a lookup get no glyph lookup caches.
 const MAX_CACHED_SUBTABLES: usize = 8;
+
+/// Multi-subtable lookups above this threshold use lazy subtable instantiation
+/// gated by zero-copy `LYTX` subtable `SetDigest`s.
+const LAZY_SUBTABLE_THRESHOLD: usize = 64;
 
 /// Coverages of fewer than 8 glyphs or ranges get no cache: searching them
 /// costs about as much as a cache hit, and a cache takes 512 bytes.
@@ -69,10 +76,12 @@ pub(super) fn lookup_count(tables: &Tables, is_subst: bool) -> u16 {
 
 /// Reads lookup `index` of GSUB, or GPOS if `is_subst` is false.
 pub(super) fn build_lookup<'a>(
+    tables_arc: &Arc<Tables>,
     tables: &'a Tables,
     is_subst: bool,
     index: u16,
-    budget: &Budget,
+    mode: LayoutAccelMode,
+    budget: &Arc<Budget>,
 ) -> Result<CachedLookup<'a>, BuildError> {
     let (list_data, offset) = if is_subst {
         lookup_location(&tables.gsub()?.lookup_list()?, index)
@@ -80,7 +89,156 @@ pub(super) fn build_lookup<'a>(
         lookup_location(&tables.gpos()?.lookup_list()?, index)
     }
     .ok_or(BuildError::Invalid)?;
+
+    let use_lytx_digests = mode != LayoutAccelMode::Baseline;
+    let use_class_defs = matches!(mode, LayoutAccelMode::Auto | LayoutAccelMode::LytxFull);
+    if use_lytx_digests {
+        if let Ok(lytx) = tables.lytx() {
+            let has_digests = if is_subst {
+                lytx.has_gsub_digests()
+            } else {
+                lytx.has_gpos_digests()
+            };
+            if has_digests {
+                if let Some(baked) = lytx.lookup(is_subst, index) {
+                    return build_lookup_from_lytx(
+                        tables_arc,
+                        list_data,
+                        is_subst,
+                        lytx,
+                        baked,
+                        use_class_defs && lytx.has_class_defs(),
+                        budget,
+                    );
+                }
+            }
+        }
+    }
+
     build_lookup_at(list_data, offset, is_subst, budget)
+}
+
+fn build_lookup_from_lytx<'a>(
+    tables_arc: &Arc<Tables>,
+    list_data: FontData<'a>,
+    is_subst: bool,
+    lytx: Lytx<'a>,
+    baked: read_fonts::tables::lytx::BakedLookup,
+    use_class_defs: bool,
+    budget: &Arc<Budget>,
+) -> Result<CachedLookup<'a>, BuildError> {
+    budget.work(1)?;
+    let count = usize::from(baked.subtable_count);
+    let is_reversed = baked.is_reversed();
+    let all_share_second_glyph = baked.all_share_second_glyph();
+    let hot_subtable = baked.hot_subtable_index();
+    let uses_class_cache = baked.uses_class_cache();
+
+    if count > LAZY_SUBTABLE_THRESHOLD {
+        let mut slots = Vec::with_capacity(count);
+        slots.resize_with(count, Once::new);
+        let walk = if all_share_second_glyph {
+            super::walk_lazy_sharing_second_glyph
+        } else {
+            super::walk_lazy_each
+        };
+        return Ok(CachedLookup {
+            props: baked.props,
+            is_subst,
+            is_reversed,
+            digest: SetDigest::from_masks(baked.digest),
+            digest_second: SetDigest::from_masks(baked.digest_second),
+            hot_subtable,
+            uses_class_cache,
+            walk,
+            subtables: CachedSubtables::Lazy {
+                lytx,
+                lazy: LazySubtables {
+                    tables: tables_arc.clone(),
+                    budget: budget.clone(),
+                    is_subst,
+                    is_reversed,
+                    use_class_defs,
+                    subtable_start: baked.subtable_start,
+                    subtable_count: baked.subtable_count,
+                    slots: slots.into_boxed_slice(),
+                },
+            },
+        });
+    }
+
+    budget.work(count)?;
+    budget.alloc::<CachedSubtable>(count)?;
+    let mut subtables = Vec::with_capacity(count);
+    for i in 0..count {
+        let sub_idx = baked.subtable_start + i as u32;
+        let Some(baked_sub) = lytx.subtable(is_subst, sub_idx) else {
+            continue;
+        };
+        let source = Source {
+            table_data: list_data,
+            offset: baked_sub.resolved_offset as usize,
+            is_subst,
+            is_reversed,
+            with_caches: i < MAX_CACHED_SUBTABLES,
+            budget,
+            lytx: if use_class_defs { Some(lytx) } else { None },
+            baked_subtable_digest: Some(baked_sub.digest),
+        };
+        match source.build(u16::from(baked_sub.lookup_type)) {
+            Ok(built) => subtables.push(built.subtable),
+            Err(BuildError::Invalid) => continue,
+            Err(BuildError::Exhausted) => return Err(BuildError::Exhausted),
+        }
+    }
+    let walk = match subtables.len() {
+        1 => super::walk_single,
+        _ if all_share_second_glyph => super::walk_sharing_second_glyph,
+        _ => super::walk_each,
+    };
+    Ok(CachedLookup {
+        props: baked.props,
+        is_subst,
+        is_reversed,
+        digest: SetDigest::from_masks(baked.digest),
+        digest_second: SetDigest::from_masks(baked.digest_second),
+        hot_subtable,
+        uses_class_cache,
+        walk,
+        subtables: CachedSubtables::Eager(subtables),
+    })
+}
+
+/// Builds a single subtable lazily from its `LYTX` `BakedSubtable` record.
+pub(super) fn build_single_lytx_subtable<'a>(
+    tables: &'a Tables,
+    is_subst: bool,
+    is_reversed: bool,
+    use_class_defs: bool,
+    subtable_start: u32,
+    position: usize,
+    budget: &Budget,
+) -> Result<CachedSubtable<'a>, BuildError> {
+    let lytx = tables.lytx().map_err(|_| BuildError::Invalid)?;
+    let baked_sub = lytx
+        .subtable(is_subst, subtable_start + position as u32)
+        .ok_or(BuildError::Invalid)?;
+    let list_data = if is_subst {
+        tables.gsub()?.lookup_list()?.offset_data()
+    } else {
+        tables.gpos()?.lookup_list()?.offset_data()
+    };
+    let source = Source {
+        table_data: list_data,
+        offset: baked_sub.resolved_offset as usize,
+        is_subst,
+        is_reversed,
+        with_caches: position < MAX_CACHED_SUBTABLES,
+        budget,
+        lytx: if use_class_defs { Some(lytx) } else { None },
+        baked_subtable_digest: Some(baked_sub.digest),
+    };
+    Ok(source.build(u16::from(baked_sub.lookup_type))?.subtable)
 }
 
 /// The data of a lookup list and the offset of lookup `index` in it.
@@ -124,10 +282,13 @@ pub(super) fn build_lookup_at<'a>(
         hot_subtable: None,
         uses_class_cache: false,
         walk: super::walk_each,
-        subtables: Vec::with_capacity(count),
+        subtables: CachedSubtables::Eager(Vec::with_capacity(count)),
     };
     let mut hot_cost = 0;
     let mut all_share_second_glyph = true;
+    let CachedSubtables::Eager(ref mut subtables_vec) = cached.subtables else {
+        unreachable!()
+    };
     for (index, subtable_offset) in lookup.subtable_offsets().iter().enumerate() {
         let source = Source {
             table_data,
@@ -136,6 +297,8 @@ pub(super) fn build_lookup_at<'a>(
             is_reversed: cached.is_reversed,
             with_caches: index < MAX_CACHED_SUBTABLES,
             budget,
+            lytx: None,
+            baked_subtable_digest: None,
         };
         let built = match source.build(lookup_type) {
             Ok(built) => built,
@@ -147,13 +310,13 @@ pub(super) fn build_lookup_at<'a>(
         cached.digest_second.union(&built.digest_second);
         if built.cache_cost > hot_cost {
             hot_cost = built.cache_cost;
-            cached.hot_subtable = Some(cached.subtables.len());
+            cached.hot_subtable = Some(subtables_vec.len());
         }
-        cached.subtables.push(built.subtable);
+        subtables_vec.push(built.subtable);
     }
     // Only the class-based contexts report a cost, and they cache classes.
     cached.uses_class_cache = cached.hot_subtable.is_some();
-    cached.walk = match cached.subtables.len() {
+    cached.walk = match subtables_vec.len() {
         1 => super::walk_single,
         _ if all_share_second_glyph => super::walk_sharing_second_glyph,
         _ => super::walk_each,
@@ -198,9 +361,22 @@ struct Source<'a, 'b> {
     is_reversed: bool,
     with_caches: bool,
     budget: &'b Budget,
+    lytx: Option<Lytx<'a>>,
+    baked_subtable_digest: Option<[u64; 3]>,
 }
 
 impl<'a> Source<'a, '_> {
+    fn baked_class_def(&self, rel_offset: u32) -> Option<ClassDef<'a>> {
+        if rel_offset == 0 {
+            return None;
+        }
+        let lytx = self.lytx?;
+        let abs_offset = self.offset.checked_add(rel_offset as usize)?;
+        let abs_u32 = u32::try_from(abs_offset).ok()?;
+        lytx.class_def(!self.is_subst, abs_u32)
+            .map(ClassDef::from_baked)
+    }
+
     fn build(self, lookup_type: u16) -> Result<BuiltSubtable<'a>, BuildError> {
         let data = self
             .table_data
@@ -265,12 +441,18 @@ impl<'a> Source<'a, '_> {
                     Some(kern) => self.finish(t.coverage(), Some(kern)),
                     None => self.finish(t.coverage(), Some(gpos::PairPos1::new(&t, budget)?)),
                 },
-                PairPos::Format2(t) => self.class_pairs(t.coverage(), gpos::ClassPairs::new(&t)),
+                PairPos::Format2(t) => {
+                    let b1 = self.baked_class_def(t.class_def1_offset().to_u32());
+                    let b2 = self.baked_class_def(t.class_def2_offset().to_u32());
+                    self.class_pairs(t.coverage(), gpos::ClassPairs::new(&t, b1, b2))
+                }
                 PairPos::Format3(t) => {
                     self.finish(t.coverage(), Some(gpos::PairPos1::new_wide(&t, budget)?))
                 }
                 PairPos::Format4(t) => {
-                    self.class_pairs(t.coverage(), gpos::ClassPairs::new_wide(&t))
+                    let b1 = self.baked_class_def(t.class_def1_offset().to_u32());
+                    let b2 = self.baked_class_def(t.class_def2_offset().to_u32());
+                    self.class_pairs(t.coverage(), gpos::ClassPairs::new_wide(&t, b1, b2))
                 }
             },
             (false, 3) => match CursivePos::read(data)? {
@@ -307,10 +489,13 @@ impl<'a> Source<'a, '_> {
                 SequenceContext::Format1(t) => {
                     self.finish(t.coverage(), context::ChainContext1::from_plain(&t))
                 }
-                SequenceContext::Format2(t) => self.finish(
-                    t.coverage(),
-                    Some(context::ChainContext2::from_plain(&t, caches, budget)?),
-                ),
+                SequenceContext::Format2(t) => {
+                    let bi = self.baked_class_def(t.class_def_offset().to_u32());
+                    self.finish(
+                        t.coverage(),
+                        Some(context::ChainContext2::from_plain(&t, bi, caches, budget)?),
+                    )
+                }
                 SequenceContext::Format3(t) => self.finish(
                     t.coverages().get(0),
                     Some(context::ChainContext3::from_plain(&t, budget)?),
@@ -318,10 +503,13 @@ impl<'a> Source<'a, '_> {
                 SequenceContext::Format4(t) => {
                     self.finish(t.coverage(), context::ChainContext1::from_plain_wide(&t))
                 }
-                SequenceContext::Format5(t) => self.finish(
-                    t.coverage(),
-                    Some(context::ChainContext2::from_plain_wide(&t, caches, budget)?),
-                ),
+                SequenceContext::Format5(t) => {
+                    let bi = self.baked_class_def(t.class_def_offset().to_u32());
+                    self.finish(
+                        t.coverage(),
+                        Some(context::ChainContext2::from_plain_wide(&t, bi, caches, budget)?),
+                    )
+                }
                 SequenceContext::Format6(t) => self.finish(
                     t.coverages().get(0),
                     Some(context::ChainContext3::from_plain_wide(&t, budget)?),
@@ -331,10 +519,15 @@ impl<'a> Source<'a, '_> {
                 ChainedSequenceContext::Format1(t) => {
                     self.finish(t.coverage(), context::ChainContext1::new(&t))
                 }
-                ChainedSequenceContext::Format2(t) => self.finish(
-                    t.coverage(),
-                    Some(context::ChainContext2::new(&t, caches, budget)?),
-                ),
+                ChainedSequenceContext::Format2(t) => {
+                    let bb = self.baked_class_def(t.backtrack_class_def_offset().to_u32());
+                    let bi = self.baked_class_def(t.input_class_def_offset().to_u32());
+                    let bl = self.baked_class_def(t.lookahead_class_def_offset().to_u32());
+                    self.finish(
+                        t.coverage(),
+                        Some(context::ChainContext2::new(&t, bb, bi, bl, caches, budget)?),
+                    )
+                }
                 ChainedSequenceContext::Format3(t) => self.finish(
                     t.input_coverages().get(0),
                     Some(context::ChainContext3::new(&t, budget)?),
@@ -342,10 +535,15 @@ impl<'a> Source<'a, '_> {
                 ChainedSequenceContext::Format4(t) => {
                     self.finish(t.coverage(), context::ChainContext1::new_wide(&t))
                 }
-                ChainedSequenceContext::Format5(t) => self.finish(
-                    t.coverage(),
-                    Some(context::ChainContext2::new_wide(&t, caches, budget)?),
-                ),
+                ChainedSequenceContext::Format5(t) => {
+                    let bb = self.baked_class_def(t.backtrack_class_def_offset().to_u32());
+                    let bi = self.baked_class_def(t.input_class_def_offset().to_u32());
+                    let bl = self.baked_class_def(t.lookahead_class_def_offset().to_u32());
+                    self.finish(
+                        t.coverage(),
+                        Some(context::ChainContext2::new_wide(&t, bb, bi, bl, caches, budget)?),
+                    )
+                }
             },
             (true, 7) | (false, 9) => {
                 let ext = ExtensionSubstFormat1::<()>::read(data)?;
@@ -395,7 +593,11 @@ impl<'a> Source<'a, '_> {
     ) -> Result<BuiltSubtable<'a>, BuildError> {
         let coverage = Coverage::required(coverage).ok_or(BuildError::Invalid)?;
         let data = data.ok_or(BuildError::Invalid)?;
-        let digest_second = data.digest_second(self.budget)?;
+        let digest_second = if self.baked_subtable_digest.is_some() {
+            SetDigest::new()
+        } else {
+            data.digest_second(self.budget)?
+        };
         let cache_cost = data.cache_cost();
         let coverage_cache = self.coverage_cache(
             &coverage,
@@ -448,10 +650,14 @@ impl<'a> Source<'a, '_> {
         digest_second: SetDigest,
         cache_cost: u32,
     ) -> Result<BuiltSubtable<'a>, BuildError> {
+        let digest = match self.baked_subtable_digest {
+            Some(masks) => SetDigest::from_masks(masks),
+            None => coverage.digest(self.budget)?,
+        };
         Ok(BuiltSubtable {
             subtable: CachedSubtable {
                 kind,
-                digest: coverage.digest(self.budget)?,
+                digest,
                 coverage,
                 coverage_cache,
                 fns,
@@ -928,7 +1134,7 @@ mod tests {
             assert_eq!(lookup.is_reversed, reverse_first);
             assert_eq!(lookup.subtables.len(), 1);
             let kept: u16 = if reverse_first { 1 } else { 3 };
-            assert!(lookup.subtables[0].coverage.covers(kept));
+            assert!(lookup.subtables.iter().next().unwrap().coverage.covers(kept));
         }
     }
 

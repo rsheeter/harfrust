@@ -137,6 +137,12 @@ pub trait LayoutTable {
     /// Whether lookups in this table can be applied to the buffer in-place.
     const IN_PLACE: bool;
 
+    /// Returns `Some(cached)` if lookup `index` is already initialized, or `None` if cold.
+    fn get_if_cached(&self, index: u16) -> Option<Option<&CachedLookup<'_>>> {
+        let _ = index;
+        None
+    }
+
     /// Get the lookup at the specified index.
     fn get_lookup(&self, index: u16) -> Option<&CachedLookup<'_>>;
 }
@@ -170,11 +176,45 @@ pub fn apply_layout_table<T: LayoutTable>(
 
     ctx.feature_mask_starts = plan.ot_map.feature_mask_starts;
 
+    let is_subst = T::KIND == LayoutTableKind::Gsub;
+    let lytx = ctx.layout.ot.lytx().filter(|l| {
+        if is_subst {
+            l.has_gsub_digests()
+        } else {
+            l.has_gpos_digests()
+        }
+    });
+    let produce_unsafe_to_concat = ctx
+        .buffer
+        .flags
+        .contains(BufferFlags::PRODUCE_UNSAFE_TO_CONCAT);
+
     for (stage_index, stage) in plan.ot_map.stages(T::KIND).iter().enumerate() {
         if let Some(table) = table {
             for lookup_map in plan.ot_map.stage_lookups(T::KIND, stage_index) {
-                let Some(lookup) = table.get_lookup(lookup_map.index) else {
-                    continue;
+                let lookup = if let Some(cached) = table.get_if_cached(lookup_map.index) {
+                    let Some(lookup) = cached else {
+                        continue;
+                    };
+                    lookup
+                } else {
+                    if let Some(lytx) = lytx {
+                        if let Some(baked) = lytx.lookup(is_subst, lookup_map.index) {
+                            if !SetDigest::may_intersect_masks(baked.digest, &ctx.buffer.digest)
+                                || (!produce_unsafe_to_concat
+                                    && !SetDigest::may_intersect_masks(
+                                        baked.digest_second,
+                                        &ctx.buffer.digest,
+                                    ))
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(lookup) = table.get_lookup(lookup_map.index) else {
+                        continue;
+                    };
+                    lookup
                 };
 
                 message_continue!(

@@ -54,6 +54,7 @@ pub struct ShaperFont<'a, 'f> {
     apply_trak: bool,
     charmap: Charmap<'a>,
     cmpt: Option<&'a Cmpt<'a>>,
+    cmpt_flat: &'a [u8],
     charmap_mode: CharmapMode,
     cmap_cache: Option<&'a CharmapCache>,
     glyph_metrics: Once<GlyphMetrics<'a>>,
@@ -78,6 +79,7 @@ const _: () = {
             apply_trak,
             charmap,
             cmpt,
+            cmpt_flat,
             charmap_mode,
             cmap_cache,
             glyph_metrics,
@@ -95,6 +97,7 @@ const _: () = {
         assert_send_sync(apply_trak);
         assert_send_sync(charmap);
         assert_send_sync(cmpt);
+        assert_send_sync(cmpt_flat);
         assert_send_sync(charmap_mode);
         assert_send_sync(cmap_cache);
         assert_send_sync(glyph_metrics);
@@ -124,6 +127,7 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
         };
         let scale = Scale::default();
         let cmpt = font.cmpt();
+        let cmpt_flat = cmpt.map_or(&[][..], Cmpt::flat_prefix);
         let cmap_cache = if cmpt.is_none() {
             cache.map(LayoutCache::cmap)
         } else {
@@ -137,6 +141,7 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
             apply_trak,
             charmap: font.charmap(),
             cmpt,
+            cmpt_flat,
             charmap_mode: CharmapMode::Auto,
             cmap_cache,
             glyph_metrics: Once::new(),
@@ -249,12 +254,24 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
     pub fn default_nominal_glyph(&self, codepoint: u32) -> Option<GlyphId> {
         match self.charmap_mode {
             CharmapMode::Auto => {
+                let off = (codepoint as usize).wrapping_mul(2);
+                if let Some(pair) = self.cmpt_flat.get(off..off + 2) {
+                    let gid = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    return (gid != 0).then(|| GlyphId::new(gid));
+                }
                 if let Some(cmpt) = self.cmpt {
                     return cmpt.map_codepoint(codepoint);
                 }
                 self.default_nominal_glyph_cached(codepoint)
             }
-            CharmapMode::CmptOnly => self.cmpt.and_then(|cmpt| cmpt.map_codepoint(codepoint)),
+            CharmapMode::CmptOnly => {
+                let off = (codepoint as usize).wrapping_mul(2);
+                if let Some(pair) = self.cmpt_flat.get(off..off + 2) {
+                    let gid = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+                    return (gid != 0).then(|| GlyphId::new(gid));
+                }
+                self.cmpt.and_then(|cmpt| cmpt.map_codepoint(codepoint))
+            }
             CharmapMode::Cached => self.default_nominal_glyph_cached(codepoint),
             CharmapMode::Uncached | CharmapMode::Batched => self.map_unicode(codepoint),
         }

@@ -522,6 +522,55 @@ impl<'a> OtData<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn use_lytx_v3_fast(&self, is_subst: bool) -> bool {
+        if !matches!(
+            self.layout_accel_mode,
+            LayoutAccelMode::Auto | LayoutAccelMode::LytxV3Fast
+        ) {
+            return false;
+        }
+        let Some(lytx) = self.tables.lytx.as_ref() else {
+            return false;
+        };
+        if !lytx.has_fast_subtables_v3() {
+            return false;
+        }
+        if is_subst {
+            lytx.has_gsub_digests() && self.tables.gsub_list_data.is_some()
+        } else {
+            lytx.has_gpos_digests() && self.tables.gpos_list_data.is_some()
+        }
+    }
+
+    /// Returns `Some((threshold, use_v3))` when a hybrid threshold mode is active
+    /// and the required `LYTX` sections are present. Lookups with `subtable_count > threshold`
+    /// execute zero-copy from mmap; lookups with `subtable_count <= threshold` use `LookupCache`.
+    #[inline(always)]
+    pub(crate) fn hybrid_zero_copy_threshold(&self, is_subst: bool) -> Option<(u16, bool)> {
+        let (threshold, want_v3) = match self.layout_accel_mode {
+            LayoutAccelMode::LytxV2Hybrid(t) => (t, false),
+            LayoutAccelMode::LytxV3Hybrid(t) => (t, true),
+            _ => return None,
+        };
+        let lytx = self.tables.lytx.as_ref()?;
+        let has_table = if is_subst {
+            lytx.has_gsub_digests() && self.tables.gsub_list_data.is_some()
+        } else {
+            lytx.has_gpos_digests() && self.tables.gpos_list_data.is_some()
+        };
+        if !has_table {
+            return None;
+        }
+        if want_v3 && lytx.has_fast_subtables_v3() {
+            Some((threshold, true))
+        } else if lytx.has_subtable_v2() {
+            Some((threshold, false))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn baked_lookup(
         &self,
         is_subst: bool,
@@ -542,12 +591,27 @@ impl<'a> OtData<'a> {
         lookup_index: u16,
         ctx: &apply::WouldApplyContext,
     ) -> bool {
+        if self.use_lytx_v3_fast(true) {
+            if let Some((lytx, list_data, baked)) = self.baked_lookup(true, lookup_index) {
+                return lookup::fast_v3::would_apply_v3(lytx, list_data, baked, ctx)
+                    == Some(true);
+            }
+            return false;
+        }
         if self.use_lytx_v2_subtables(true) {
             if let Some((lytx, list_data, baked)) = self.baked_lookup(true, lookup_index) {
                 return lookup::baked::would_apply_baked(lytx, list_data, baked, ctx)
                     == Some(true);
             }
             return false;
+        }
+        if let Some((threshold, _use_v3)) = self.hybrid_zero_copy_threshold(true) {
+            if let Some((lytx, list_data, baked)) = self.baked_lookup(true, lookup_index) {
+                if baked.subtable_count > threshold {
+                    return lookup::baked::would_apply_baked(lytx, list_data, baked, ctx)
+                        == Some(true);
+                }
+            }
         }
         self.lookup(LayoutTableKind::Gsub, lookup_index)
             .is_some_and(|lookup| lookup.would_apply(ctx) == Some(true))

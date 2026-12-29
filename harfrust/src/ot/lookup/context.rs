@@ -451,6 +451,27 @@ impl<'a> ChainContext2<'a> {
     }
 
     #[inline(always)]
+    pub fn from_raw(
+        data: FontData<'a>,
+        range: core::ops::Range<usize>,
+        chained: bool,
+        backtrack: ClassDef<'a>,
+        input: ClassDef<'a>,
+        lookahead: ClassDef<'a>,
+        baked_digests: &'a [u8],
+    ) -> Self {
+        Self {
+            backtrack,
+            input,
+            lookahead,
+            class_caches: None,
+            rule_sets: RuleSets::new(data, range, NARROW.into()),
+            layout: RuleLayout::new(chained, NARROW),
+            rule_set_digests: RuleSetDigests::Baked(baked_digests),
+        }
+    }
+
+    #[inline(always)]
     pub fn new_baked(
         table: &ChainedSequenceContextFormat2<'a>,
         baked_backtrack: Option<ClassDef<'a>>,

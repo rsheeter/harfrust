@@ -14,7 +14,8 @@ pub(crate) mod baked;
 mod build;
 mod context;
 mod coverage;
-mod gpos;
+pub(crate) mod fast_v3;
+pub(crate) mod gpos;
 mod gsub;
 
 #[cfg(test)]

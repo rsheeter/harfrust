@@ -998,7 +998,19 @@ impl<'a, 'f, 'c> ApplyContext<'a, 'f, 'c> {
 
         self.lookup_index = sub_lookup_index;
         let is_subst = self.table_index == LayoutTableKind::Gsub;
-        let applied = if self.layout.ot.use_lytx_v2_subtables(is_subst) {
+        let applied = if self.layout.ot.use_lytx_v3_fast(is_subst) {
+            if let Some((lytx, list_data, baked)) =
+                self.layout.ot.baked_lookup(is_subst, sub_lookup_index)
+            {
+                self.lookup_props = baked.props;
+                self.update_matchers();
+                crate::ot::lookup::fast_v3::apply_v3_lookup(
+                    lytx, list_data, is_subst, baked, self, false,
+                )
+            } else {
+                None
+            }
+        } else if self.layout.ot.use_lytx_v2_subtables(is_subst) {
             if let Some((lytx, list_data, baked)) =
                 self.layout.ot.baked_lookup(is_subst, sub_lookup_index)
             {
@@ -1007,6 +1019,48 @@ impl<'a, 'f, 'c> ApplyContext<'a, 'f, 'c> {
                 crate::ot::lookup::baked::apply_baked_lookup(
                     lytx, list_data, is_subst, baked, self, false,
                 )
+            } else {
+                None
+            }
+        } else if let Some((threshold, use_v3)) =
+            self.layout.ot.hybrid_zero_copy_threshold(is_subst)
+        {
+            let cached_opt = if is_subst {
+                self.layout.ot.gsub().and_then(|t| t.lookups.get_if_cached(sub_lookup_index))
+            } else {
+                self.layout.ot.gpos().and_then(|t| t.lookups.get_if_cached(sub_lookup_index))
+            };
+            if let Some(cached) = cached_opt {
+                cached.and_then(|lookup| {
+                    self.lookup_props = lookup.props();
+                    self.update_matchers();
+                    lookup.apply(self, false)
+                })
+            } else if let Some((lytx, list_data, baked)) =
+                self.layout.ot.baked_lookup(is_subst, sub_lookup_index)
+            {
+                if baked.subtable_count > threshold {
+                    self.lookup_props = baked.props;
+                    self.update_matchers();
+                    if use_v3 {
+                        crate::ot::lookup::fast_v3::apply_v3_lookup(
+                            lytx, list_data, is_subst, baked, self, false,
+                        )
+                    } else {
+                        crate::ot::lookup::baked::apply_baked_lookup(
+                            lytx, list_data, is_subst, baked, self, false,
+                        )
+                    }
+                } else {
+                    self.layout
+                        .ot
+                        .lookup(self.table_index, sub_lookup_index)
+                        .and_then(|lookup| {
+                            self.lookup_props = lookup.props();
+                            self.update_matchers();
+                            lookup.apply(self, false)
+                        })
+                }
             } else {
                 None
             }

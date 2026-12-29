@@ -60,6 +60,17 @@ pub enum LayoutAccelMode {
     /// directly against `mmap` slices without allocating per-lookup or
     /// per-subtable heap caches.
     LytxV2Subtables,
+    /// Hybrid threshold over `LYTX` v2: cache lookups with `<= threshold`
+    /// subtables in `LookupCache` (using flat `ClassDef`s + digests) and
+    /// execute lookups with `> threshold` subtables zero-copy from `mmap`.
+    LytxV2Hybrid(u16),
+    /// Use `LYTX` v3 native little-endian fast subtable descriptors with zero
+    /// `LookupCache` heap allocation and zero per-pass big-endian re-parsing.
+    LytxV3Fast,
+    /// Hybrid threshold over `LYTX` v3: cache lookups with `<= threshold`
+    /// subtables in `LookupCache` and execute `> threshold` lookups via
+    /// native-LE `LYTX` v3 zero-copy descriptors.
+    LytxV3Hybrid(u16),
 }
 
 /// A font configured for shaping and font queries.

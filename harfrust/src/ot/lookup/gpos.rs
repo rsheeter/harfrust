@@ -279,7 +279,7 @@ impl SecondGlyph {
     /// from after the pair, and the glyph, searching the first time. Without
     /// one, marks the buffer unsafe to concatenate as far as the search went.
     #[inline(always)]
-    fn get(&mut self, ctx: &mut ApplyContext) -> Option<(usize, usize, GlyphId)> {
+    pub(crate) fn get(&mut self, ctx: &mut ApplyContext) -> Option<(usize, usize, GlyphId)> {
         if let Self::Unknown = self {
             *self = Self::search(ctx);
         }
@@ -816,7 +816,7 @@ fn is_kerning(format1: ValueFormat, format2: ValueFormat) -> bool {
 /// Adds a kerning `value` to the current glyph's advance, then moves on to
 /// the second glyph of the pair.
 #[inline(always)]
-fn apply_kerning(
+pub(crate) fn apply_kerning(
     ctx: &mut ApplyContext,
     second_index: usize,
     buf_idx: usize,

@@ -142,6 +142,14 @@ pub(crate) struct MultipleSubst1<'a> {
 }
 
 impl<'a> MultipleSubst1<'a> {
+    #[inline(always)]
+    pub fn from_raw(data: FontData<'a>, range: core::ops::Range<usize>, width: usize) -> Self {
+        Self {
+            sequences: Offsets::new(data, range, width),
+            glyph_width: width as u8,
+        }
+    }
+
     pub fn new(table: &MultipleSubstFormat1<'a>) -> Option<Self> {
         let range = table.sequence_offsets_byte_range();
         Some(Self {
@@ -389,6 +397,20 @@ impl<'a> LigatureSubst1<'a> {
     pub fn new_wide(table: &LigatureSubstFormat2<'a>, budget: &Budget) -> Result<Self, Exhausted> {
         let range = table.ligature_set_offsets_byte_range();
         Self::from_sets(Offsets::new(table.offset_data(), range, WIDE), WIDE, budget)
+    }
+
+    #[inline(always)]
+    pub fn from_raw(
+        data: FontData<'a>,
+        range: core::ops::Range<usize>,
+        width: usize,
+        seconds: SetDigest,
+    ) -> Self {
+        Self {
+            seconds,
+            ligature_sets: Offsets::new(data, range, width),
+            width: width as u8,
+        }
     }
 
     #[inline(always)]

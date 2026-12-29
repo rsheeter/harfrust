@@ -92,7 +92,13 @@ pub(super) fn build_lookup<'a>(
     .ok_or(BuildError::Invalid)?;
 
     let use_lytx_digests = mode != LayoutAccelMode::Baseline;
-    let use_class_defs = matches!(mode, LayoutAccelMode::Auto | LayoutAccelMode::LytxFull);
+    let use_class_defs = matches!(
+        mode,
+        LayoutAccelMode::Auto
+            | LayoutAccelMode::LytxFull
+            | LayoutAccelMode::LytxV2Hybrid(_)
+            | LayoutAccelMode::LytxV3Hybrid(_)
+    );
     if use_lytx_digests {
         if let Ok(lytx) = tables.lytx() {
             let has_digests = if is_subst {

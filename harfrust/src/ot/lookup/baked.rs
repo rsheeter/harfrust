@@ -611,7 +611,7 @@ fn read_rule_set_digests<'a>(lytx: Lytx<'a>, aux: BakedSubtableAux) -> &'a [u8] 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_baked_subtable(
+pub(crate) fn apply_baked_subtable(
     lytx: Lytx<'_>,
     list_data: FontData<'_>,
     is_subst: bool,

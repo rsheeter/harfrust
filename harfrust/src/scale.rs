@@ -52,6 +52,27 @@ impl Scale {
         }
     }
 
+    /// Returns true if horizontal scaling is the identity (1:1 font units).
+    #[inline(always)]
+    pub(crate) fn is_x_identity(&self) -> bool {
+        self.x_mult == (1 << 16) && self.x_multf == 1.0
+    }
+
+    /// Scales an exact `F48Dot16` horizontal metric and clamps to the sign of the scale.
+    #[inline(always)]
+    pub(crate) fn scale_and_clamp_x_f48dot16(&self, value: F48Dot16) -> i32 {
+        let scaled = if value.to_bits().trailing_zeros() >= 16 {
+            if let Ok(integer) = i32::try_from(value.to_bits() >> 16) {
+                self.scale_x(integer)
+            } else {
+                self.scale_x_f(value.to_f32())
+            }
+        } else {
+            self.scale_x_f(value.to_f32())
+        };
+        self.clamp_x_advance(scaled)
+    }
+
     /// Converts a horizontal distance from font units.
     #[inline(always)]
     pub fn scale_x(&self, x: i32) -> i32 {

@@ -96,8 +96,8 @@ pub use feature::Feature;
 pub use language::Language;
 pub use script::Script;
 pub use shaper_font::{
-    Advances, CharmapMode, FontFuncs, GlyphExtents, NominalGlyphs, RawAdvances, RawNominalGlyphs,
-    ShaperFont,
+    Advances, CharmapMode, FontFuncs, GlyphExtents, MetricsMode, NominalGlyphs, RawAdvances,
+    RawNominalGlyphs, ShaperFont,
 };
 pub use tag::{LanguageTags, ScriptTags};
 

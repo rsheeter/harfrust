@@ -3,8 +3,9 @@ use self::layout::LayoutTableKind;
 use super::buffer::GlyphPropsFlags;
 use super::{set_digest::SetDigest, tag::TagExt};
 use crate::budget::{Budget, Exhausted};
+use crate::once::Once;
 use crate::Tag;
-use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, sync::Arc, vec::Vec};
 use lookup::{CachedLookup, ClassDef, Coverage, LookupCache};
 use read_fonts::model::Tables;
 use read_fonts::{
@@ -56,7 +57,7 @@ pub(crate) mod lookup_flags {
 pub struct OtCache {
     pub gsub: LookupCache,
     pub gpos: LookupCache,
-    pub gdef_glyph_props_cache: MappingCache,
+    pub gdef_glyph_props_cache: Once<Box<MappingCache>>,
     tables: Option<Yoke<CachedTables<'static>, Arc<Tables>>>,
     pub(crate) has_gdef: bool,
     pub(crate) gsub_len: u32,
@@ -216,7 +217,7 @@ impl OtCache {
             // A missing table has no lookups.
             gsub: LookupCache::new(tables.clone(), true, budget.clone()),
             gpos: LookupCache::new(tables, false, budget.clone()),
-            gdef_glyph_props_cache: MappingCache::new(),
+            gdef_glyph_props_cache: Once::new(),
             has_gdef: parsed.is_some_and(|cached| cached.has_gdef),
             gsub_len: parsed.map_or(0, |cached| cached.gsub_len),
             gdef_len: parsed.map_or(0, |cached| cached.gdef_len),
@@ -389,12 +390,13 @@ pub struct OtData<'a> {
     /// Whether a layout table has lookup variations, which plans then
     /// resolve per feature at `coords`.
     pub has_lookup_variations: bool,
+    pub(crate) fcmx_glyphs: &'a [u8],
 }
 
 static EMPTY_OT_CACHE: OtCache = OtCache {
     gsub: LookupCache::EMPTY,
     gpos: LookupCache::EMPTY,
-    gdef_glyph_props_cache: MappingCache::empty(),
+    gdef_glyph_props_cache: Once::new(),
     tables: None,
     has_gdef: false,
     gsub_len: 0,
@@ -409,6 +411,7 @@ pub(crate) static EMPTY_OT_DATA: OtData<'static> = OtData {
     coords: &[],
     feature_variations: [None; 2],
     has_lookup_variations: false,
+    fcmx_glyphs: &[],
 };
 
 impl<'a> OtData<'a> {
@@ -429,7 +432,12 @@ impl<'a> OtData<'a> {
             coords,
             feature_variations: [variations.gsub, variations.gpos],
             has_lookup_variations: variations.has_lookup_variations,
+            fcmx_glyphs: &[],
         }
+    }
+
+    pub(crate) fn set_fcmx_glyphs(&mut self, glyphs: &'a [u8]) {
+        self.fcmx_glyphs = glyphs;
     }
 
     pub fn gsub(&self) -> Option<GsubTable<'a>> {
@@ -475,7 +483,20 @@ impl<'a> OtData<'a> {
     pub(crate) fn glyph_props(&self, glyph: GlyphId) -> u16 {
         let glyph = glyph.to_u32();
 
-        if let Some(props) = self.cache.gdef_glyph_props_cache.get(glyph) {
+        if !self.fcmx_glyphs.is_empty() {
+            let off = (glyph as usize).wrapping_mul(4);
+            if let Some(pair) = self.fcmx_glyphs.get(off + 2..off + 4) {
+                return u16::from_le_bytes([pair[0], pair[1]]);
+            }
+            return 0;
+        }
+
+        let cache = self
+            .cache
+            .gdef_glyph_props_cache
+            .get_or_init(|| Box::new(MappingCache::new()));
+
+        if let Some(props) = cache.get(glyph) {
             return props as u16;
         }
 
@@ -489,7 +510,7 @@ impl<'a> OtData<'a> {
             _ => 0,
         };
 
-        self.cache.gdef_glyph_props_cache.set(glyph, props as u32);
+        cache.set(glyph, props as u32);
 
         props
     }

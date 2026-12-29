@@ -190,8 +190,8 @@ impl OtShapeContext<'_, '_, '_> {
             }
         }
 
-        self.substitute_pre();
-        self.position();
+        let fused_positions_valid = self.substitute_pre();
+        self.position(fused_positions_valid);
         self.substitute_post();
 
         propagate_flags(self.buffer);
@@ -205,7 +205,11 @@ impl OtShapeContext<'_, '_, '_> {
     }
 
     // hb_ot_substitute_pre: <https://github.com/harfbuzz/harfbuzz/blob/22ea52f42fa4fc168be91ef4e56aee3affda6e28/src/hb-ot-shape.cc#L936>
-    fn substitute_pre(&mut self) {
+    fn substitute_pre(&mut self) -> bool {
+        if let Some(fused_valid) = self.try_fused_ascii_substitute_pre() {
+            return fused_valid;
+        }
+
         self.substitute_default();
 
         self.buffer.allocate_gsubgpos_vars();
@@ -215,6 +219,79 @@ impl OtShapeContext<'_, '_, '_> {
         if self.plan.apply_morx && self.plan.apply_gpos {
             aat::layout::remove_deleted_glyphs(self.buffer);
         }
+        false
+    }
+
+    /// Single-pass fused `FCMX` fast path for printable LTR ASCII runs:
+    /// resolves `codepoint -> (gid, advance, gdef_props)` in one 8-byte LE load,
+    /// populates `glyph_props` + `SetDigest` + `pos.x_advance` simultaneously,
+    /// and skips `position_default` when GSUB makes zero substitutions.
+    fn try_fused_ascii_substitute_pre(&mut self) -> Option<bool> {
+        let fcmx = self.font.active_fcmx()?;
+        if !self.font.has_no_funcs()
+            || !self.font.normalized_coords().is_empty()
+            || self.buffer.direction != Direction::LeftToRight
+            || self.target_direction != Direction::LeftToRight
+            || self.plan.apply_morx
+            || self.plan.fallback_glyph_classes
+            || self.plan.fallback_mark_positioning
+            || self.plan.ot_shaper.decompose.is_some()
+            || self.plan.ot_shaper.compose.is_some()
+            || self.buffer.scratch_flags != 0
+            || self.buffer.len == 0
+        {
+            return None;
+        }
+
+        let len = self.buffer.len;
+        // Verify all characters are printable ASCII and mapped in FCMX before mutating buffer.
+        for info in &self.buffer.info[..len] {
+            let cp = info.glyph_id;
+            if cp < 0x20 || cp > 0x7E || fcmx.lookup_latin1(cp).is_none() {
+                return None;
+            }
+        }
+
+        self.setup_masks();
+        self.buffer.allocate_gsubgpos_vars();
+        if self.buffer.pos.len() < len {
+            self.buffer.pos.resize(len, GlyphPosition::default());
+        }
+
+        let scale_id = self.font.scale.is_x_identity();
+        let mut digest = crate::set_digest::SetDigest::new();
+        for (info, pos) in self.buffer.info[..len]
+            .iter_mut()
+            .zip(self.buffer.pos[..len].iter_mut())
+        {
+            let (gid, adv, gdef_props) = fcmx.lookup_latin1(info.glyph_id).unwrap();
+            let gid32 = u32::from(gid);
+            info.glyph_id = gid32;
+            info.set_glyph_props(gdef_props);
+            info.set_lig_props(0);
+            digest.add(gid32);
+            pos.x_advance = if scale_id {
+                i32::from(adv)
+            } else {
+                self.font
+                    .scale
+                    .clamp_x_advance(self.font.scale.scale_x(i32::from(adv)))
+            };
+            pos.y_advance = 0;
+            pos.x_offset = 0;
+            pos.y_offset = 0;
+            pos.var = 0;
+        }
+        self.buffer.content_type = Some(ContentType::Glyphs);
+        self.buffer.digest = digest;
+
+        gsub::substitute(self.plan, self.font, self.buffer);
+
+        let gsub_changed = self.buffer.len != len
+            || self.buffer.info[..self.buffer.len]
+                .iter()
+                .any(|info| info.substituted());
+        Some(!gsub_changed)
     }
 
     // hb_ot_substitute_post: <https://github.com/harfbuzz/harfbuzz/blob/22ea52f42fa4fc168be91ef4e56aee3affda6e28/src/hb-ot-shape.cc#L951>
@@ -293,10 +370,16 @@ impl OtShapeContext<'_, '_, '_> {
     }
 
     // hb_ot_position: <https://github.com/harfbuzz/harfbuzz/blob/22ea52f42fa4fc168be91ef4e56aee3affda6e28/src/hb-ot-shape.cc#L1094>
-    fn position(&mut self) {
-        self.buffer.clear_positions();
-
-        self.position_default();
+    fn position(&mut self, fused_positions_valid: bool) {
+        if fused_positions_valid {
+            self.buffer.have_output = false;
+            self.buffer.have_positions = true;
+            self.buffer.out_len = 0;
+            self.buffer.have_separate_output = false;
+        } else {
+            self.buffer.clear_positions();
+            self.position_default();
+        }
         self.position_plan();
 
         if self.buffer.direction.is_backward() {

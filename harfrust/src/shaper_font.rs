@@ -4,6 +4,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{mem::size_of, ops::Deref, ptr, slice};
 use read_fonts::tables::cmap::{MapVariant, UvsSubtable};
 use read_fonts::tables::cmpt::Cmpt;
+use read_fonts::tables::fmtx::{Fcmx, Fmtx};
 use read_fonts::types::GlyphId;
 use read_fonts::TableProvider;
 use yoke::{Yoke, Yokeable};
@@ -40,6 +41,20 @@ pub enum CharmapMode {
     CmptOnly,
 }
 
+/// Selects how [`ShaperFont`] resolves horizontal metrics (`hmtx`/`HVAR`) and fused `GDEF`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MetricsMode {
+    /// Use `FCMX` when present, else `FMTX` when present, else standard `hmtx`/`HVAR`/`GDEF`.
+    #[default]
+    Auto,
+    /// Ignore `FMTX` and `FCMX`; always use standard `hmtx`/`HVAR` and `GDEF` cache.
+    Baseline,
+    /// Use standalone `FMTX` for horizontal metrics (+ flat `HVAR`) when present, ignoring `FCMX`.
+    FmtxOnly,
+    /// Use fused `FCMX` for `cmap` + `hmtx` (+ flat `HVAR`) + `GDEF` + single-pass ASCII fast path.
+    FcmxOnly,
+}
+
 /// A font configured for shaping and font queries.
 ///
 /// Uses the font's own character map and metrics by default. A scale and
@@ -55,7 +70,10 @@ pub struct ShaperFont<'a, 'f> {
     charmap: Charmap<'a>,
     cmpt: Option<&'a Cmpt<'a>>,
     cmpt_flat: &'a [u8],
+    fmtx: Option<&'a Fmtx<'a>>,
+    fcmx: Option<&'a Fcmx<'a>>,
     charmap_mode: CharmapMode,
+    metrics_mode: MetricsMode,
     cmap_cache: Option<&'a CharmapCache>,
     glyph_metrics: Once<GlyphMetrics<'a>>,
     cache: Option<&'a LayoutCache>,
@@ -80,7 +98,10 @@ const _: () = {
             charmap,
             cmpt,
             cmpt_flat,
+            fmtx,
+            fcmx,
             charmap_mode,
+            metrics_mode,
             cmap_cache,
             glyph_metrics,
             cache,
@@ -98,7 +119,10 @@ const _: () = {
         assert_send_sync(charmap);
         assert_send_sync(cmpt);
         assert_send_sync(cmpt_flat);
+        assert_send_sync(fmtx);
+        assert_send_sync(fcmx);
         assert_send_sync(charmap_mode);
+        assert_send_sync(metrics_mode);
         assert_send_sync(cmap_cache);
         assert_send_sync(glyph_metrics);
         assert_send_sync(cache);
@@ -128,7 +152,13 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
         let scale = Scale::default();
         let cmpt = font.cmpt();
         let cmpt_flat = cmpt.map_or(&[][..], Cmpt::flat_prefix);
-        let cmap_cache = if cmpt.is_none() {
+        let fmtx = font.fmtx();
+        let fcmx = font.fcmx();
+        let mut ot = ot;
+        if let Some(f) = fcmx {
+            ot.set_fcmx_glyphs(f.glyphs_bytes());
+        }
+        let cmap_cache = if fcmx.is_none() && cmpt.is_none() {
             cache.map(LayoutCache::cmap)
         } else {
             None
@@ -142,7 +172,10 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
             charmap: font.charmap(),
             cmpt,
             cmpt_flat,
+            fmtx,
+            fcmx,
             charmap_mode: CharmapMode::Auto,
+            metrics_mode: MetricsMode::Auto,
             cmap_cache,
             glyph_metrics: Once::new(),
             cache,
@@ -154,11 +187,7 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
     /// Sets the character mapping strategy used by default glyph lookups.
     pub fn set_charmap_mode(&mut self, mode: CharmapMode) {
         self.charmap_mode = mode;
-        self.cmap_cache = match mode {
-            CharmapMode::Cached => self.cache.map(LayoutCache::cmap),
-            CharmapMode::Auto if self.cmpt.is_none() => self.cache.map(LayoutCache::cmap),
-            _ => None,
-        };
+        self.refresh_caches();
     }
 
     /// Returns a new shaping font with the specified character mapping strategy.
@@ -170,6 +199,62 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
     /// Returns the active character mapping strategy.
     pub fn charmap_mode(&self) -> CharmapMode {
         self.charmap_mode
+    }
+
+    /// Sets the flat metrics strategy used by default metrics and fused lookups.
+    pub fn set_metrics_mode(&mut self, mode: MetricsMode) {
+        self.metrics_mode = mode;
+        self.refresh_caches();
+    }
+
+    /// Returns a new shaping font with the specified flat metrics strategy.
+    pub fn with_metrics_mode(mut self, mode: MetricsMode) -> Self {
+        self.set_metrics_mode(mode);
+        self
+    }
+
+    /// Returns the active flat metrics strategy.
+    pub fn metrics_mode(&self) -> MetricsMode {
+        self.metrics_mode
+    }
+
+    fn refresh_caches(&mut self) {
+        let use_fcmx = matches!(self.metrics_mode, MetricsMode::Auto | MetricsMode::FcmxOnly)
+            && self.fcmx.is_some();
+        if use_fcmx {
+            self.ot.set_fcmx_glyphs(self.fcmx.unwrap().glyphs_bytes());
+        } else {
+            self.ot.set_fcmx_glyphs(&[]);
+        }
+        self.cmap_cache = match self.charmap_mode {
+            CharmapMode::Cached => self.cache.map(LayoutCache::cmap),
+            CharmapMode::Auto if !use_fcmx && self.cmpt.is_none() => {
+                self.cache.map(LayoutCache::cmap)
+            }
+            _ => None,
+        };
+    }
+
+    #[inline(always)]
+    pub(crate) fn active_fcmx(&self) -> Option<&'a Fcmx<'a>> {
+        match self.metrics_mode {
+            MetricsMode::Auto | MetricsMode::FcmxOnly => self.fcmx,
+            MetricsMode::Baseline | MetricsMode::FmtxOnly => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn active_fmtx(&self) -> Option<&'a Fmtx<'a>> {
+        match self.metrics_mode {
+            MetricsMode::Auto if self.fcmx.is_none() => self.fmtx,
+            MetricsMode::FmtxOnly => self.fmtx,
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_no_funcs(&self) -> bool {
+        self.funcs.is_none()
     }
 
     /// Returns the currently active normalized coordinates.
@@ -254,6 +339,9 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
     pub fn default_nominal_glyph(&self, codepoint: u32) -> Option<GlyphId> {
         match self.charmap_mode {
             CharmapMode::Auto => {
+                if let Some(fcmx) = self.active_fcmx() {
+                    return fcmx.map_codepoint(codepoint);
+                }
                 let off = (codepoint as usize).wrapping_mul(2);
                 if let Some(pair) = self.cmpt_flat.get(off..off + 2) {
                     let gid = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
@@ -304,6 +392,9 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
     pub fn default_nominal_glyphs(&self, glyphs: NominalGlyphs<'_>) -> usize {
         match self.charmap_mode {
             CharmapMode::Auto => {
+                if let Some(fcmx) = self.active_fcmx() {
+                    return fcmx.map_batched(glyphs.into_iter());
+                }
                 if let Some(cmpt) = self.cmpt {
                     return cmpt.map_batched(glyphs.into_iter());
                 }
@@ -373,6 +464,37 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
 
     /// Returns the scaled horizontal advance from the font's own tables.
     pub fn default_glyph_h_advance(&self, glyph: GlyphId) -> i32 {
+        if let Some(fcmx) = self.active_fcmx() {
+            let coords = self.font.normalized_coords();
+            if coords.is_empty() {
+                let adv = i32::from(fcmx.advance(glyph));
+                return if self.scale.is_x_identity() {
+                    adv
+                } else {
+                    self.scale.clamp_x_advance(self.scale.scale_x(adv))
+                };
+            } else if fcmx.var_section().is_some() {
+                let scalars = self.font.fmtx_scalars();
+                return self
+                    .scale
+                    .scale_and_clamp_x_f48dot16(fcmx.advance_varied(glyph, scalars));
+            }
+        } else if let Some(fmtx) = self.active_fmtx() {
+            let coords = self.font.normalized_coords();
+            if coords.is_empty() {
+                let adv = i32::from(fmtx.advance(glyph));
+                return if self.scale.is_x_identity() {
+                    adv
+                } else {
+                    self.scale.clamp_x_advance(self.scale.scale_x(adv))
+                };
+            } else if fmtx.var_section().is_some() {
+                let scalars = self.font.fmtx_scalars();
+                return self
+                    .scale
+                    .scale_and_clamp_x_f48dot16(fmtx.advance_varied(glyph, scalars));
+            }
+        }
         self.scale
             .clamp_x_advance(self.glyph_metrics().h_advance(glyph))
     }
@@ -388,6 +510,53 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
 
     /// Writes scaled horizontal advances from the font's own tables.
     pub fn default_glyph_h_advances(&self, advances: Advances<'_>) {
+        if let Some(fcmx) = self.active_fcmx() {
+            let coords = self.font.normalized_coords();
+            if coords.is_empty() {
+                if self.scale.is_x_identity() {
+                    for (glyph, out) in advances {
+                        *out = i32::from(fcmx.advance(glyph));
+                    }
+                } else {
+                    for (glyph, out) in advances {
+                        let adv = i32::from(fcmx.advance(glyph));
+                        *out = self.scale.clamp_x_advance(self.scale.scale_x(adv));
+                    }
+                }
+                return;
+            } else if fcmx.var_section().is_some() {
+                let scalars = self.font.fmtx_scalars();
+                for (glyph, out) in advances {
+                    *out = self
+                        .scale
+                        .scale_and_clamp_x_f48dot16(fcmx.advance_varied(glyph, scalars));
+                }
+                return;
+            }
+        } else if let Some(fmtx) = self.active_fmtx() {
+            let coords = self.font.normalized_coords();
+            if coords.is_empty() {
+                if self.scale.is_x_identity() {
+                    for (glyph, out) in advances {
+                        *out = i32::from(fmtx.advance(glyph));
+                    }
+                } else {
+                    for (glyph, out) in advances {
+                        let adv = i32::from(fmtx.advance(glyph));
+                        *out = self.scale.clamp_x_advance(self.scale.scale_x(adv));
+                    }
+                }
+                return;
+            } else if fmtx.var_section().is_some() {
+                let scalars = self.font.fmtx_scalars();
+                for (glyph, out) in advances {
+                    *out = self
+                        .scale
+                        .scale_and_clamp_x_f48dot16(fmtx.advance_varied(glyph, scalars));
+                }
+                return;
+            }
+        }
         self.glyph_metrics().h_advance_batched(
             |advance| self.scale.clamp_x_advance(advance),
             advances.into_iter(),

@@ -148,6 +148,7 @@ impl<const KEY_BITS: usize, const VALUE_BITS: usize, const CACHE_SIZE: usize, T:
 impl<const KEY_BITS: usize, const VALUE_BITS: usize, const CACHE_SIZE: usize>
     CacheCore<KEY_BITS, VALUE_BITS, CACHE_SIZE, AtomicU16>
 {
+    #[allow(dead_code)]
     pub const fn empty() -> Self {
         Self {
             values: [const { AtomicU16::new(u16::MAX) }; CACHE_SIZE],

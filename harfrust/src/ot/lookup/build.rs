@@ -91,12 +91,16 @@ pub(super) fn build_lookup<'a>(
     }
     .ok_or(BuildError::Invalid)?;
 
-    let use_lytx_digests = mode != LayoutAccelMode::Baseline;
+    let use_lytx_digests = !matches!(
+        mode,
+        LayoutAccelMode::Baseline | LayoutAccelMode::FlatKern | LayoutAccelMode::FusedLatin
+    );
     let use_class_defs = matches!(
         mode,
         LayoutAccelMode::Auto
             | LayoutAccelMode::LytxFull
             | LayoutAccelMode::LytxV2Hybrid(_)
+            | LayoutAccelMode::LytxV2HybridFusedLatin(_)
             | LayoutAccelMode::LytxV3Hybrid(_)
     );
     if use_lytx_digests {

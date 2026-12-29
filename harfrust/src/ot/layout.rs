@@ -177,6 +177,11 @@ pub fn apply_layout_table<T: LayoutTable>(
     ctx.feature_mask_starts = plan.ot_map.feature_mask_starts;
 
     let is_subst = T::KIND == LayoutTableKind::Gsub;
+    let krnx_flat = if !is_subst {
+        ctx.layout.ot.krnx_for_flat_kern()
+    } else {
+        None
+    };
     let use_v3_fast = ctx.layout.ot.use_lytx_v3_fast(is_subst);
     let use_v2_baked = !use_v3_fast && ctx.layout.ot.use_lytx_v2_subtables(is_subst);
     let hybrid_threshold = if !use_v3_fast && !use_v2_baked {
@@ -199,6 +204,15 @@ pub fn apply_layout_table<T: LayoutTable>(
     for (stage_index, stage) in plan.ot_map.stages(T::KIND).iter().enumerate() {
         if let Some(table) = table {
             for lookup_map in plan.ot_map.stage_lookups(T::KIND, stage_index) {
+                if let Some(krnx) = krnx_flat {
+                    if lookup_map.index == krnx.kern_lookup_index()
+                        && ctx.buffer.direction.is_horizontal()
+                        && !produce_unsafe_to_concat
+                        && apply_flat_kern_lookup(&mut ctx, krnx, lookup_map.mask)
+                    {
+                        continue;
+                    }
+                }
                 if use_v3_fast || use_v2_baked {
                     let Some(lytx_ref) = lytx else {
                         continue;
@@ -1601,4 +1615,68 @@ pub fn clear_substitution_flags(
     }
 
     Some(false)
+}
+
+/// Applies a zero-copy `KRNX` flat kerning lookup directly to `ctx.buffer` without
+/// allocating `PairPos2Caches`, `MappingCache`, or `LookupCache` entries.
+/// Returns `true` if handled, or `false` to fall back to standard HarfRust `GPOS`.
+#[inline]
+fn apply_flat_kern_lookup(
+    ctx: &mut ApplyContext,
+    krnx: read_fonts::tables::krnx::Krnx<'_>,
+    mask: crate::Mask,
+) -> bool {
+    let flags = krnx.kern_lookup_flags();
+    let ignore_marks = if flags == 0 {
+        false
+    } else if flags == crate::ot::lookup_flags::IGNORE_MARKS {
+        true
+    } else {
+        return false;
+    };
+
+    let len = ctx.buffer.len;
+    if len < 2 {
+        return true;
+    }
+    let scale = ctx.scale;
+    let infos = &ctx.buffer.info[..len];
+    let positions = &mut ctx.buffer.pos[..len];
+
+    if !ignore_marks {
+        for i in 0..len - 1 {
+            if (infos[i].mask & mask) == 0 || (infos[i + 1].mask & mask) == 0 {
+                continue;
+            }
+            let k = krnx.kern_pair(infos[i].glyph_id, infos[i + 1].glyph_id);
+            if k != 0 {
+                positions[i].x_advance = positions[i]
+                    .x_advance
+                    .saturating_add(scale.scale_x(i32::from(k)));
+            }
+        }
+    } else {
+        for i in 0..len - 1 {
+            if (infos[i].mask & mask) == 0 || infos[i].is_mark() {
+                continue;
+            }
+            let mut j = i + 1;
+            while j < len && infos[j].is_mark() {
+                j += 1;
+            }
+            if j >= len {
+                break;
+            }
+            if (infos[j].mask & mask) == 0 {
+                continue;
+            }
+            let k = krnx.kern_pair(infos[i].glyph_id, infos[j].glyph_id);
+            if k != 0 {
+                positions[i].x_advance = positions[i]
+                    .x_advance
+                    .saturating_add(scale.scale_x(i32::from(k)));
+            }
+        }
+    }
+    true
 }

@@ -190,8 +190,15 @@ impl OtShapeContext<'_, '_, '_> {
             }
         }
 
-        self.substitute_pre();
-        self.position();
+        self.substitute_default();
+        if !self.try_fused_simple_latin() {
+            self.buffer.allocate_gsubgpos_vars();
+            self.substitute_plan();
+            if self.plan.apply_morx && self.plan.apply_gpos {
+                aat::layout::remove_deleted_glyphs(self.buffer);
+            }
+            self.position();
+        }
         self.substitute_post();
 
         propagate_flags(self.buffer);
@@ -205,6 +212,7 @@ impl OtShapeContext<'_, '_, '_> {
     }
 
     // hb_ot_substitute_pre: <https://github.com/harfbuzz/harfbuzz/blob/22ea52f42fa4fc168be91ef4e56aee3affda6e28/src/hb-ot-shape.cc#L936>
+    #[allow(dead_code)]
     fn substitute_pre(&mut self) {
         self.substitute_default();
 
@@ -215,6 +223,114 @@ impl OtShapeContext<'_, '_, '_> {
         if self.plan.apply_morx && self.plan.apply_gpos {
             aat::layout::remove_deleted_glyphs(self.buffer);
         }
+    }
+
+    /// Experiment 6B: Fused simple-Latin single-pass fast path (`liga` + `hmtx` + flat `kern`).
+    /// Returns `true` if the buffer was completely shaped in one fused pass, or `false` to fall
+    /// back seamlessly to standard HarfRust `GSUB` + `GPOS` layout.
+    #[inline]
+    fn try_fused_simple_latin(&mut self) -> bool {
+        if self.plan.script != Some(Script::LATIN)
+            || self.buffer.direction != Direction::LeftToRight
+            || self.plan.language.is_some()
+            || !self.features.is_empty()
+            || !self.plan.user_features.is_empty()
+            || self.plan.apply_morx
+            || self.plan.apply_kerx
+            || self.plan.apply_kern
+            || self.plan.apply_trak
+            || self.plan.fallback_mark_positioning
+            || self.plan.fallback_glyph_classes
+            || self
+                .buffer
+                .flags
+                .contains(BufferFlags::PRODUCE_UNSAFE_TO_CONCAT)
+        {
+            return false;
+        }
+        let ot = self.font.layout().ot;
+        let Some(krnx) = ot.krnx_for_fused_latin() else {
+            return false;
+        };
+        if (self.buffer.scratch_flags
+            & (HB_BUFFER_SCRATCH_FLAG_HAS_DEFAULT_IGNORABLES
+                | HB_BUFFER_SCRATCH_FLAG_HAS_SPACE_FALLBACK
+                | HB_BUFFER_SCRATCH_FLAG_HAS_FRACTION_SLASH))
+            != 0
+        {
+            return false;
+        }
+
+        let len = self.buffer.len;
+        let mut has_liga_first = false;
+        for info in &self.buffer.info[..len] {
+            let g = info.glyph_id;
+            if krnx.is_unsafe_glyph(g) {
+                return false;
+            }
+            if krnx.is_liga_first(g) {
+                has_liga_first = true;
+            }
+        }
+
+        if has_liga_first && len > 1 {
+            let mut read_idx = 0usize;
+            let mut write_idx = 0usize;
+            while read_idx < len {
+                let first_gid = self.buffer.info[read_idx].glyph_id;
+                let rem = len - read_idx - 1;
+                if rem > 0 && krnx.is_liga_first(first_gid) {
+                    if let Some((lig_gid, consumed)) = krnx.match_ligature_with(
+                        first_gid,
+                        rem,
+                        |k| self.buffer.info[read_idx + 1 + k].glyph_id,
+                    ) {
+                        let mut min_cluster = self.buffer.info[read_idx].cluster;
+                        for k in 1..consumed {
+                            let c = self.buffer.info[read_idx + k].cluster;
+                            if c < min_cluster {
+                                min_cluster = c;
+                            }
+                        }
+                        let mut out_info = self.buffer.info[read_idx];
+                        out_info.glyph_id = lig_gid;
+                        out_info.cluster = min_cluster;
+                        self.buffer.info[write_idx] = out_info;
+                        write_idx += 1;
+                        read_idx += consumed;
+                        continue;
+                    }
+                }
+                if write_idx != read_idx {
+                    self.buffer.info[write_idx] = self.buffer.info[read_idx];
+                }
+                write_idx += 1;
+                read_idx += 1;
+            }
+            self.buffer.len = write_idx;
+        }
+
+        self.buffer.clear_positions();
+        self.glyph_h_advances();
+
+        let out_len = self.buffer.len;
+        if krnx.has_kern() && out_len > 1 {
+            let scale = self.font.scale;
+            let infos = &self.buffer.info[..out_len];
+            let positions = &mut self.buffer.pos[..out_len];
+            let mut g1 = infos[0].glyph_id;
+            for i in 0..out_len - 1 {
+                let g2 = infos[i + 1].glyph_id;
+                let k = krnx.kern_pair(g1, g2);
+                if k != 0 {
+                    positions[i].x_advance = positions[i]
+                        .x_advance
+                        .saturating_add(scale.scale_x(i32::from(k)));
+                }
+                g1 = g2;
+            }
+        }
+        true
     }
 
     // hb_ot_substitute_post: <https://github.com/harfbuzz/harfbuzz/blob/22ea52f42fa4fc168be91ef4e56aee3affda6e28/src/hb-ot-shape.cc#L951>

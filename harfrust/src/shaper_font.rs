@@ -71,6 +71,18 @@ pub enum LayoutAccelMode {
     /// subtables in `LookupCache` and execute `> threshold` lookups via
     /// native-LE `LYTX` v3 zero-copy descriptors.
     LytxV3Hybrid(u16),
+    /// Experiment 6A: Use zero-copy `KRNX` unified flat kerning matrix and
+    /// compact `PairPosFormat1` exceptions for the `GPOS` `kern` lookup alone
+    /// (zero heap allocation for kerning; standard HarfRust for everything else).
+    FlatKern,
+    /// Experiment 6B: Use zero-copy `KRNX` flat kerning + fused simple-Latin
+    /// single-pass fast path (`liga` + `hmtx` + `kern` + flat `GDEF`), falling
+    /// back seamlessly to standard HarfRust (+ `FlatKern`) on any non-fast-path
+    /// glyph or feature.
+    FusedLatin,
+    /// Experiment 6 + 2c combined: `LYTX` v2 `Hybrid(threshold)` plus `KRNX`
+    /// flat kerning and fused simple-Latin single-pass fast path.
+    LytxV2HybridFusedLatin(u16),
 }
 
 /// A font configured for shaping and font queries.

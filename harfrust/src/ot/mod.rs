@@ -18,6 +18,7 @@ use read_fonts::{
             LookupVariationRecord, LookupVariations, Script as LayoutScript,
             SelectedFeatureVariations,
         },
+        krnx::Krnx,
         lytx::Lytx,
         varc::CoverageTable,
         variations::{DeltaSetIndex, ItemVariationStore},
@@ -236,6 +237,7 @@ pub(crate) struct CachedTables<'a> {
     gpos_list_data: Option<FontData<'a>>,
     gdef: CachedGdef<'a>,
     lytx: Option<Lytx<'a>>,
+    krnx: Option<Krnx<'a>>,
     /// Whether GDEF is used: present, and not one of the known broken ones.
     has_gdef: bool,
     gsub_len: u32,
@@ -262,6 +264,7 @@ impl<'a> CachedTables<'a> {
         gpos_list_data: None,
         gdef: CachedGdef::EMPTY,
         lytx: None,
+        krnx: None,
         has_gdef: false,
         gsub_len: 0,
         gdef_len: 0,
@@ -278,6 +281,7 @@ impl<'a> CachedTables<'a> {
             .and_then(|g| g.lookup_list().ok().map(|l| l.offset_data()));
         let gdef = tables.gdef().ok();
         let lytx = tables.lytx().ok();
+        let krnx = tables.krnx().ok();
         let len = |data: Option<FontData>| data.map_or(0, |data| data.len() as u32);
         let gsub_len = len(gsub.as_ref().map(|table| table.offset_data()));
         let gpos_len = len(gpos.as_ref().map(|table| table.offset_data()));
@@ -294,6 +298,7 @@ impl<'a> CachedTables<'a> {
                 CachedGdef::new(&gdef, skip_eager_mark_sets, budget)
             }),
             lytx,
+            krnx,
             gsub_len,
             gdef_len,
         }
@@ -494,10 +499,54 @@ impl<'a> OtData<'a> {
 
     #[inline(always)]
     pub(crate) fn lytx(&self) -> Option<&'a Lytx<'a>> {
-        if self.layout_accel_mode == LayoutAccelMode::Baseline {
+        if matches!(
+            self.layout_accel_mode,
+            LayoutAccelMode::Baseline | LayoutAccelMode::FlatKern | LayoutAccelMode::FusedLatin
+        ) {
             return None;
         }
         self.tables.lytx.as_ref()
+    }
+
+    #[inline(always)]
+    pub(crate) fn krnx_for_flat_kern(&self) -> Option<Krnx<'a>> {
+        if !matches!(
+            self.layout_accel_mode,
+            LayoutAccelMode::FlatKern
+                | LayoutAccelMode::FusedLatin
+                | LayoutAccelMode::LytxV2HybridFusedLatin(_)
+        ) {
+            return None;
+        }
+        let krnx = self.tables.krnx?;
+        if !krnx.has_kern() {
+            return None;
+        }
+        if krnx.has_var_deltas() && self.var_store.is_some() {
+            return None;
+        }
+        Some(krnx)
+    }
+
+    #[inline(always)]
+    pub(crate) fn krnx_for_fused_latin(&self) -> Option<Krnx<'a>> {
+        if !matches!(
+            self.layout_accel_mode,
+            LayoutAccelMode::FusedLatin | LayoutAccelMode::LytxV2HybridFusedLatin(_)
+        ) {
+            return None;
+        }
+        let krnx = self.tables.krnx?;
+        if !krnx.has_fused_latin() {
+            return None;
+        }
+        if krnx.has_var_deltas() && self.var_store.is_some() {
+            return None;
+        }
+        if self.has_lookup_variations {
+            return None;
+        }
+        Some(krnx)
     }
 
     #[inline(always)]
@@ -548,7 +597,9 @@ impl<'a> OtData<'a> {
     #[inline(always)]
     pub(crate) fn hybrid_zero_copy_threshold(&self, is_subst: bool) -> Option<(u16, bool)> {
         let (threshold, want_v3) = match self.layout_accel_mode {
-            LayoutAccelMode::LytxV2Hybrid(t) => (t, false),
+            LayoutAccelMode::LytxV2Hybrid(t) | LayoutAccelMode::LytxV2HybridFusedLatin(t) => {
+                (t, false)
+            }
             LayoutAccelMode::LytxV3Hybrid(t) => (t, true),
             _ => return None,
         };

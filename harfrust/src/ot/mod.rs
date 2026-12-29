@@ -232,6 +232,8 @@ impl OtCache {
 pub(crate) struct CachedTables<'a> {
     gsub: Option<Gsub<'a>>,
     gpos: Option<Gpos<'a>>,
+    gsub_list_data: Option<FontData<'a>>,
+    gpos_list_data: Option<FontData<'a>>,
     gdef: CachedGdef<'a>,
     lytx: Option<Lytx<'a>>,
     /// Whether GDEF is used: present, and not one of the known broken ones.
@@ -256,6 +258,8 @@ impl<'a> CachedTables<'a> {
     const EMPTY: Self = Self {
         gsub: None,
         gpos: None,
+        gsub_list_data: None,
+        gpos_list_data: None,
         gdef: CachedGdef::EMPTY,
         lytx: None,
         has_gdef: false,
@@ -266,6 +270,12 @@ impl<'a> CachedTables<'a> {
     fn new(tables: &'a Tables, budget: &Budget) -> Self {
         let gsub = tables.gsub().ok();
         let gpos = tables.gpos().ok();
+        let gsub_list_data = gsub
+            .as_ref()
+            .and_then(|g| g.lookup_list().ok().map(|l| l.offset_data()));
+        let gpos_list_data = gpos
+            .as_ref()
+            .and_then(|g| g.lookup_list().ok().map(|l| l.offset_data()));
         let gdef = tables.gdef().ok();
         let lytx = tables.lytx().ok();
         let len = |data: Option<FontData>| data.map_or(0, |data| data.len() as u32);
@@ -277,6 +287,8 @@ impl<'a> CachedTables<'a> {
         Self {
             gsub,
             gpos,
+            gsub_list_data,
+            gpos_list_data,
             has_gdef: gdef.is_some(),
             gdef: gdef.map_or(CachedGdef::EMPTY, |gdef| {
                 CachedGdef::new(&gdef, skip_eager_mark_sets, budget)
@@ -486,6 +498,59 @@ impl<'a> OtData<'a> {
             return None;
         }
         self.tables.lytx.as_ref()
+    }
+
+    #[inline(always)]
+    pub(crate) fn use_lytx_v2_subtables(&self, is_subst: bool) -> bool {
+        if !matches!(
+            self.layout_accel_mode,
+            LayoutAccelMode::Auto | LayoutAccelMode::LytxV2Subtables
+        ) {
+            return false;
+        }
+        let Some(lytx) = self.tables.lytx.as_ref() else {
+            return false;
+        };
+        if !lytx.has_subtable_v2() {
+            return false;
+        }
+        if is_subst {
+            lytx.has_gsub_digests() && self.tables.gsub_list_data.is_some()
+        } else {
+            lytx.has_gpos_digests() && self.tables.gpos_list_data.is_some()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn baked_lookup(
+        &self,
+        is_subst: bool,
+        index: u16,
+    ) -> Option<(Lytx<'a>, FontData<'a>, read_fonts::tables::lytx::BakedLookup)> {
+        let lytx = self.tables.lytx?;
+        let list_data = if is_subst {
+            self.tables.gsub_list_data?
+        } else {
+            self.tables.gpos_list_data?
+        };
+        let baked = lytx.lookup(is_subst, index)?;
+        Some((lytx, list_data, baked))
+    }
+
+    pub(crate) fn would_apply_lookup(
+        &self,
+        lookup_index: u16,
+        ctx: &apply::WouldApplyContext,
+    ) -> bool {
+        if self.use_lytx_v2_subtables(true) {
+            if let Some((lytx, list_data, baked)) = self.baked_lookup(true, lookup_index) {
+                return lookup::baked::would_apply_baked(lytx, list_data, baked, ctx)
+                    == Some(true);
+            }
+            return false;
+        }
+        self.lookup(LayoutTableKind::Gsub, lookup_index)
+            .is_some_and(|lookup| lookup.would_apply(ctx) == Some(true))
     }
 
     pub fn gsub(&self) -> Option<GsubTable<'a>> {
@@ -1148,10 +1213,28 @@ mod tests {
             LayoutAccelMode::Baseline,
             LayoutAccelMode::LytxDigestsAndGdef,
             LayoutAccelMode::LytxFull,
+            LayoutAccelMode::LytxV2Subtables,
         ] {
             let actual = shape_snapshot(&bad_font, mode, text);
             assert_eq!(actual, expected, "mismatch for malformed LYTX in mode {mode:?}");
         }
+
+        // Malformed LYTX v2 table (corrupt Section 4 aux count) must also fall back cleanly.
+        let mut bad_v2 = vec![0u8; read_fonts::tables::lytx::LYTX_HEADER_V2_LEN + 16];
+        bad_v2[0..4].copy_from_slice(&read_fonts::tables::lytx::LYTX_MAGIC.to_le_bytes());
+        bad_v2[4..6].copy_from_slice(&read_fonts::tables::lytx::LYTX_VERSION_2.to_le_bytes());
+        bad_v2[6..8].copy_from_slice(
+            &read_fonts::tables::lytx::LYTX_FLAG_HAS_SUBTABLE_V2.to_le_bytes(),
+        );
+        bad_v2[48..52].copy_from_slice(&(read_fonts::tables::lytx::LYTX_HEADER_V2_LEN as u32).to_le_bytes());
+        // Claim 99 gsub aux entries when gsub_subtable_count == 0
+        bad_v2[64..68].copy_from_slice(&99u32.to_le_bytes());
+        let bad_v2_font = inject_sfnt_table(base_bytes, *b"LYTX", &bad_v2);
+        assert!(crate::Font::new(bad_v2_font.clone(), 0).unwrap().tables().lytx().is_err());
+        assert_eq!(
+            shape_snapshot(&bad_v2_font, LayoutAccelMode::LytxV2Subtables, text),
+            expected
+        );
 
         // Valid minimal LYTX table with baked GDEF props must parse cleanly and match Baseline.
         let base_font = crate::Font::new(base_bytes.to_vec(), 0).unwrap();
@@ -1195,6 +1278,7 @@ mod tests {
             LayoutAccelMode::Baseline,
             LayoutAccelMode::LytxDigestsAndGdef,
             LayoutAccelMode::LytxFull,
+            LayoutAccelMode::LytxV2Subtables,
         ] {
             let actual = shape_snapshot(&lytx_font, mode, text);
             assert_eq!(actual, expected, "mismatch for valid LYTX in mode {mode:?}");

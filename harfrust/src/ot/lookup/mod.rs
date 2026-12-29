@@ -10,6 +10,7 @@
 //! [`yoke::Yoke`] with a reference to the font's shared tables; see
 //! [`CachedLookupRef`].
 
+pub(crate) mod baked;
 mod build;
 mod context;
 mod coverage;
@@ -35,9 +36,281 @@ use read_fonts::{FontData, FontRead};
 use yoke::erased::ErasedArcCart;
 use yoke::{Yoke, Yokeable};
 
+/// Exact breakdown of retained heap memory inside `LookupCache` (GSUB + GPOS).
+#[allow(missing_docs)]
+#[derive(Clone, Debug, Default)]
+pub struct LayoutHeapBreakdown {
+    pub lookup_slots_bytes: usize,
+    pub lookup_slots_allocs: usize,
+    pub cached_lookup_boxes_bytes: usize,
+    pub cached_lookup_boxes_allocs: usize,
+    pub eager_subtable_vecs_bytes: usize,
+    pub eager_subtable_vecs_allocs: usize,
+    pub eager_subtable_count: usize,
+    pub lazy_slot_arrays_bytes: usize,
+    pub lazy_slot_arrays_allocs: usize,
+    pub lazy_subtable_boxes_bytes: usize,
+    pub lazy_subtable_boxes_allocs: usize,
+    pub coverage_index_cache_bytes: usize,
+    pub coverage_index_cache_allocs: usize,
+    pub coverage_binary_cache_bytes: usize,
+    pub coverage_binary_cache_allocs: usize,
+    pub coverage_array_bytes: usize,
+    pub coverage_array_allocs: usize,
+    pub pair_set_digests_bytes: usize,
+    pub pair_set_digests_allocs: usize,
+    pub rule_set_digests_bytes: usize,
+    pub rule_set_digests_allocs: usize,
+    pub pair_pos2_caches_bytes: usize,
+    pub pair_pos2_caches_allocs: usize,
+    pub chain_class_caches_bytes: usize,
+    pub chain_class_caches_allocs: usize,
+    pub boxed_kind_pair_pos2_bytes: usize,
+    pub boxed_kind_pair_pos2_allocs: usize,
+    pub boxed_kind_pair_kern2_bytes: usize,
+    pub boxed_kind_pair_kern2_allocs: usize,
+    pub boxed_kind_mark_base_bytes: usize,
+    pub boxed_kind_mark_base_allocs: usize,
+    pub boxed_kind_mark_lig_bytes: usize,
+    pub boxed_kind_mark_lig_allocs: usize,
+    pub boxed_kind_mark_mark_bytes: usize,
+    pub boxed_kind_mark_mark_allocs: usize,
+    pub boxed_kind_chain_ctx2_bytes: usize,
+    pub boxed_kind_chain_ctx2_allocs: usize,
+    pub sizeof_cached_subtable: usize,
+    pub sizeof_cached_lookup_ref: usize,
+    pub sizeof_cached_subtable_ref: usize,
+    pub subtable_kind_counts: [( &'static str, usize); 19],
+}
+
+impl LayoutHeapBreakdown {
+    /// Total accounted heap bytes inside `LookupCache`.
+    pub fn total_bytes(&self) -> usize {
+        self.lookup_slots_bytes
+            + self.cached_lookup_boxes_bytes
+            + self.eager_subtable_vecs_bytes
+            + self.lazy_slot_arrays_bytes
+            + self.lazy_subtable_boxes_bytes
+            + self.coverage_index_cache_bytes
+            + self.coverage_binary_cache_bytes
+            + self.coverage_array_bytes
+            + self.pair_set_digests_bytes
+            + self.rule_set_digests_bytes
+            + self.pair_pos2_caches_bytes
+            + self.chain_class_caches_bytes
+            + self.boxed_kind_pair_pos2_bytes
+            + self.boxed_kind_pair_kern2_bytes
+            + self.boxed_kind_mark_base_bytes
+            + self.boxed_kind_mark_lig_bytes
+            + self.boxed_kind_mark_mark_bytes
+            + self.boxed_kind_chain_ctx2_bytes
+    }
+
+    /// Total accounted heap allocations inside `LookupCache`.
+    pub fn total_allocs(&self) -> usize {
+        self.lookup_slots_allocs
+            + self.cached_lookup_boxes_allocs
+            + self.eager_subtable_vecs_allocs
+            + self.lazy_slot_arrays_allocs
+            + self.lazy_subtable_boxes_allocs
+            + self.coverage_index_cache_allocs
+            + self.coverage_binary_cache_allocs
+            + self.coverage_array_allocs
+            + self.pair_set_digests_allocs
+            + self.rule_set_digests_allocs
+            + self.pair_pos2_caches_allocs
+            + self.chain_class_caches_allocs
+            + self.boxed_kind_pair_pos2_allocs
+            + self.boxed_kind_pair_kern2_allocs
+            + self.boxed_kind_mark_base_allocs
+            + self.boxed_kind_mark_lig_allocs
+            + self.boxed_kind_mark_mark_allocs
+            + self.boxed_kind_chain_ctx2_allocs
+    }
+
+    fn init_kind_names(&mut self) {
+        self.sizeof_cached_subtable = size_of::<CachedSubtable<'static>>();
+        self.sizeof_cached_lookup_ref = size_of::<CachedLookupRef>();
+        self.sizeof_cached_subtable_ref = size_of::<CachedSubtableRef>();
+        let names = [
+            "SingleSubst1",
+            "SingleSubst2",
+            "MultipleSubst1",
+            "AlternateSubst1",
+            "LigatureSubst1",
+            "ReverseChainSubst1",
+            "SinglePos1",
+            "SinglePos2",
+            "PairPos1",
+            "PairPos2",
+            "PairKern1",
+            "PairKern2",
+            "CursivePos1",
+            "MarkBasePos1",
+            "MarkLigPos1",
+            "MarkMarkPos1",
+            "ChainContext1",
+            "ChainContext2",
+            "ChainContext3",
+        ];
+        for (slot, name) in self.subtable_kind_counts.iter_mut().zip(names) {
+            slot.0 = name;
+        }
+    }
+
+    fn add_subtable(&mut self, sub: &CachedSubtable<'_>) {
+        match &sub.coverage_cache {
+            Some(CoverageCache::Index(_)) => {
+                self.coverage_index_cache_bytes += size_of::<MappingCache>();
+                self.coverage_index_cache_allocs += 1;
+            }
+            Some(CoverageCache::Binary(_)) => {
+                self.coverage_binary_cache_bytes += size_of::<BinaryCache>();
+                self.coverage_binary_cache_allocs += 1;
+            }
+            None => {}
+        }
+        let kind_idx = match &sub.kind {
+            CachedSubtableKind::SingleSubst1(_) => 0,
+            CachedSubtableKind::SingleSubst2(_) => 1,
+            CachedSubtableKind::MultipleSubst1(_) => 2,
+            CachedSubtableKind::AlternateSubst1(_) => 3,
+            CachedSubtableKind::LigatureSubst1(_) => 4,
+            CachedSubtableKind::ReverseChainSubst1(t) => {
+                let (b1, a1) = t.backtrack.heap_bytes();
+                let (b2, a2) = t.lookahead.heap_bytes();
+                self.coverage_array_bytes += b1 + b2;
+                self.coverage_array_allocs += a1 + a2;
+                5
+            }
+            CachedSubtableKind::SinglePos1(_) => 6,
+            CachedSubtableKind::SinglePos2(_) => 7,
+            CachedSubtableKind::PairPos1(t) => {
+                let (b, a) = t.pair_set_digests.heap_bytes();
+                self.pair_set_digests_bytes += b;
+                self.pair_set_digests_allocs += a;
+                8
+            }
+            CachedSubtableKind::PairPos2(t) => {
+                self.boxed_kind_pair_pos2_bytes += size_of::<gpos::PairPos2<'static>>();
+                self.boxed_kind_pair_pos2_allocs += 1;
+                if t.caches.is_some() {
+                    self.pair_pos2_caches_bytes += size_of::<gpos::PairPos2Caches>();
+                    self.pair_pos2_caches_allocs += 1;
+                }
+                9
+            }
+            CachedSubtableKind::PairKern1(t) => {
+                let (b, a) = t.pair_set_digests.heap_bytes();
+                self.pair_set_digests_bytes += b;
+                self.pair_set_digests_allocs += a;
+                10
+            }
+            CachedSubtableKind::PairKern2(t) => {
+                self.boxed_kind_pair_kern2_bytes += size_of::<gpos::PairKern2<'static>>();
+                self.boxed_kind_pair_kern2_allocs += 1;
+                if t.caches.is_some() {
+                    self.pair_pos2_caches_bytes += size_of::<gpos::PairPos2Caches>();
+                    self.pair_pos2_caches_allocs += 1;
+                }
+                11
+            }
+            CachedSubtableKind::CursivePos1(_) => 12,
+            CachedSubtableKind::MarkBasePos1(_) => {
+                self.boxed_kind_mark_base_bytes += size_of::<gpos::MarkBasePos1<'static>>();
+                self.boxed_kind_mark_base_allocs += 1;
+                13
+            }
+            CachedSubtableKind::MarkLigPos1(_) => {
+                self.boxed_kind_mark_lig_bytes += size_of::<gpos::MarkLigPos1<'static>>();
+                self.boxed_kind_mark_lig_allocs += 1;
+                14
+            }
+            CachedSubtableKind::MarkMarkPos1(_) => {
+                self.boxed_kind_mark_mark_bytes += size_of::<gpos::MarkMarkPos1<'static>>();
+                self.boxed_kind_mark_mark_allocs += 1;
+                15
+            }
+            CachedSubtableKind::ChainContext1(_) => 16,
+            CachedSubtableKind::ChainContext2(t) => {
+                self.boxed_kind_chain_ctx2_bytes += size_of::<context::ChainContext2<'static>>();
+                self.boxed_kind_chain_ctx2_allocs += 1;
+                if t.class_caches.is_some() {
+                    self.chain_class_caches_bytes += size_of::<context::ChainClassCaches>();
+                    self.chain_class_caches_allocs += 1;
+                }
+                let (b, a) = t.rule_set_digests.heap_bytes();
+                self.rule_set_digests_bytes += b;
+                self.rule_set_digests_allocs += a;
+                17
+            }
+            CachedSubtableKind::ChainContext3(t) => {
+                let (b1, a1) = t.inputs.heap_bytes();
+                let (b2, a2) = t.backtrack.heap_bytes();
+                let (b3, a3) = t.lookahead.heap_bytes();
+                self.coverage_array_bytes += b1 + b2 + b3;
+                self.coverage_array_allocs += a1 + a2 + a3;
+                18
+            }
+        };
+        self.subtable_kind_counts[kind_idx].1 += 1;
+    }
+}
+
+impl LookupCache {
+    pub(crate) fn accumulate_heap_breakdown(&self, out: &mut LayoutHeapBreakdown) {
+        out.init_kind_names();
+        let Some(lookups) = self.lookups.get() else {
+            return;
+        };
+        if !lookups.is_empty() {
+            out.lookup_slots_bytes +=
+                lookups.len() * size_of::<Once<Option<Box<CachedLookupRef>>>>();
+            out.lookup_slots_allocs += 1;
+        }
+        for cell in lookups.iter() {
+            let Some(Some(lookup_box)) = cell.get() else {
+                continue;
+            };
+            out.cached_lookup_boxes_bytes += size_of::<CachedLookupRef>();
+            out.cached_lookup_boxes_allocs += 1;
+            let lookup = Yoke::get(lookup_box);
+            match &lookup.subtables {
+                CachedSubtables::Eager(v) => {
+                    if v.capacity() > 0 {
+                        out.eager_subtable_vecs_bytes +=
+                            v.capacity() * size_of::<CachedSubtable<'static>>();
+                        out.eager_subtable_vecs_allocs += 1;
+                    }
+                    out.eager_subtable_count += v.len();
+                    for sub in v {
+                        out.add_subtable(sub);
+                    }
+                }
+                CachedSubtables::Lazy(inner) => {
+                    let lazy = &inner.lazy;
+                    if !lazy.slots.is_empty() {
+                        out.lazy_slot_arrays_bytes +=
+                            lazy.slots.len() * size_of::<Once<Option<Box<CachedSubtableRef>>>>();
+                        out.lazy_slot_arrays_allocs += 1;
+                    }
+                    for slot in &lazy.slots {
+                        if let Some(Some(sub_box)) = slot.get() {
+                            out.lazy_subtable_boxes_bytes += size_of::<CachedSubtableRef>();
+                            out.lazy_subtable_boxes_allocs += 1;
+                            out.add_subtable(Yoke::get(sub_box));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The lookups of GSUB or GPOS, each parsed on first use.
 pub(crate) struct LookupCache {
-    lookups: Vec<Once<Option<Box<CachedLookupRef>>>>,
+    lookups: Once<Box<[Once<Option<Box<CachedLookupRef>>>]>>,
+    count: u16,
     /// The font's shared tables, which lookups are cached against.
     tables: Option<Arc<Tables>>,
     is_subst: bool,
@@ -46,7 +319,8 @@ pub(crate) struct LookupCache {
 
 impl LookupCache {
     pub const EMPTY: Self = Self {
-        lookups: Vec::new(),
+        lookups: Once::new(),
+        count: 0,
         tables: None,
         is_subst: false,
         budget: None,
@@ -56,22 +330,33 @@ impl LookupCache {
         let count = tables
             .as_deref()
             .map_or(0, |tables| build::lookup_count(tables, is_subst));
-        let count = usize::from(count);
-        if budget.work(count).is_err()
-            || budget
-                .alloc::<Once<Option<Box<CachedLookupRef>>>>(count)
-                .is_err()
-        {
-            return Self::EMPTY;
-        }
-        let mut lookups = Vec::with_capacity(count);
-        lookups.resize_with(count, Once::new);
         Self {
-            lookups,
+            lookups: Once::new(),
+            count,
             tables,
             is_subst,
             budget: Some(budget),
         }
+    }
+
+    fn slots(&self) -> &[Once<Option<Box<CachedLookupRef>>>] {
+        self.lookups.get_or_init(|| {
+            let count = usize::from(self.count);
+            let Some(budget) = self.budget.as_ref() else {
+                return Box::default();
+            };
+            if count == 0
+                || budget.work(count).is_err()
+                || budget
+                    .alloc::<Once<Option<Box<CachedLookupRef>>>>(count)
+                    .is_err()
+            {
+                return Box::default();
+            }
+            let mut lookups = Vec::with_capacity(count);
+            lookups.resize_with(count, Once::new);
+            lookups.into_boxed_slice()
+        })
     }
 
     #[cfg(test)]
@@ -81,12 +366,13 @@ impl LookupCache {
 
     #[inline(always)]
     pub fn get_if_cached(&self, index: u16) -> Option<Option<&CachedLookup<'_>>> {
-        let cell = self.lookups.get(usize::from(index))?;
+        let lookups = self.lookups.get()?;
+        let cell = lookups.get(usize::from(index))?;
         cell.get().map(|opt| opt.as_deref().map(Yoke::get))
     }
 
     pub fn get_with_mode(&self, index: u16, mode: LayoutAccelMode) -> Option<&CachedLookup<'_>> {
-        let cell = self.lookups.get(usize::from(index))?;
+        let cell = self.slots().get(usize::from(index))?;
         // Checked before `get_or_init`, whose initializer would otherwise
         // weigh down the path taken every time.
         let lookup = match cell.get() {
@@ -159,10 +445,13 @@ pub struct CachedLookup<'a> {
 #[derive(Yokeable)]
 enum CachedSubtables<'a> {
     Eager(Vec<CachedSubtable<'a>>),
-    Lazy {
-        lytx: Lytx<'a>,
-        lazy: LazySubtables,
-    },
+    Lazy(Box<LazyCachedSubtables<'a>>),
+}
+
+#[derive(Yokeable)]
+struct LazyCachedSubtables<'a> {
+    lytx: Lytx<'a>,
+    lazy: LazySubtables,
 }
 
 impl<'a> CachedSubtables<'a> {
@@ -170,7 +459,7 @@ impl<'a> CachedSubtables<'a> {
     fn len(&self) -> usize {
         match self {
             Self::Eager(v) => v.len(),
-            Self::Lazy { lazy, .. } => usize::from(lazy.subtable_count),
+            Self::Lazy(inner) => usize::from(inner.lazy.subtable_count),
         }
     }
 
@@ -183,7 +472,7 @@ impl<'a> CachedSubtables<'a> {
     fn iter(&self) -> core::slice::Iter<'_, CachedSubtable<'a>> {
         match self {
             Self::Eager(v) => v.iter(),
-            Self::Lazy { .. } => [].iter(),
+            Self::Lazy(_) => [].iter(),
         }
     }
 }
@@ -275,7 +564,7 @@ impl CachedLookup<'_> {
         let glyph = ctx.glyphs[0].into();
         let len = match &self.subtables {
             CachedSubtables::Eager(v) => v.len(),
-            CachedSubtables::Lazy { lazy, .. } => usize::from(lazy.subtable_count),
+            CachedSubtables::Lazy(inner) => usize::from(inner.lazy.subtable_count),
         };
         if !self.digest.may_have(glyph) || !ctx.charge(1 + len) {
             return Some(false);
@@ -290,7 +579,9 @@ impl CachedLookup<'_> {
                     }
                 }
             }
-            CachedSubtables::Lazy { lytx, lazy } => {
+            CachedSubtables::Lazy(inner) => {
+                let lytx = inner.lytx;
+                let lazy = &inner.lazy;
                 for pos in 0..usize::from(lazy.subtable_count) {
                     let Some(digest) =
                         lytx.subtable_digest(lazy.is_subst, lazy.subtable_start + pos as u32)
@@ -388,9 +679,11 @@ fn walk_lazy_each(
     use_hot_subtable_cache: bool,
 ) -> Option<()> {
     let glyph = ctx.buffer.cur(0)?.glyph_id;
-    let CachedSubtables::Lazy { lytx, lazy } = &lookup.subtables else {
+    let CachedSubtables::Lazy(inner) = &lookup.subtables else {
         return None;
     };
+    let lytx = inner.lytx;
+    let lazy = &inner.lazy;
     let count = usize::from(lazy.subtable_count);
     for position in 0..count {
         let Some(digest) =
@@ -426,9 +719,11 @@ fn walk_lazy_sharing_second_glyph(
     _: bool,
 ) -> Option<()> {
     let glyph = ctx.buffer.cur(0)?.glyph_id;
-    let CachedSubtables::Lazy { lytx, lazy } = &lookup.subtables else {
+    let CachedSubtables::Lazy(inner) = &lookup.subtables else {
         return None;
     };
+    let lytx = inner.lytx;
+    let lazy = &inner.lazy;
     let mut second = SecondGlyph::Unknown;
     let count = usize::from(lazy.subtable_count);
     for position in 0..count {
@@ -849,7 +1144,7 @@ fn be_value<const W: usize>(value: &[u8; W]) -> u32 {
 
 /// An array of offsets to child tables, with the data they are relative to.
 #[derive(Clone, Copy, Default)]
-struct Offsets<'a> {
+pub(crate) struct Offsets<'a> {
     data: FontData<'a>,
     offsets: Uints<'a>,
 }
@@ -957,10 +1252,10 @@ mod tests {
         );
         let budget = Arc::new(Budget::new(1 << 20, 1 << 20));
         let cache = LookupCache::new(Some(tables), true, budget.clone());
-        assert!(!cache.lookups.is_empty());
+        assert!(!cache.slots().is_empty());
         budget.work(budget.remaining().0).unwrap();
         assert!(cache.get(0).is_none());
-        assert!(matches!(cache.lookups[0].get(), Some(None)));
+        assert!(matches!(cache.slots()[0].get(), Some(None)));
         let remaining = budget.remaining();
         assert!(cache.get(0).is_none());
         assert_eq!(budget.remaining(), remaining);
@@ -975,7 +1270,7 @@ mod tests {
         for index in [53, 87, 118] {
             assert!(cache.gpos.get(index).is_none());
             assert!(matches!(
-                cache.gpos.lookups[index as usize].get(),
+                cache.gpos.slots()[index as usize].get(),
                 Some(None)
             ));
         }
@@ -1055,7 +1350,7 @@ mod tests {
                 .sum::<usize>();
             let cache = OtCache::new(Some(tables));
             for lookups in [&cache.gsub, &cache.gpos] {
-                for index in 0..lookups.lookups.len() {
+                for index in 0..usize::from(lookups.count) {
                     assert!(
                         lookups.get(index as u16).is_some(),
                         "lookup {index}: {}",

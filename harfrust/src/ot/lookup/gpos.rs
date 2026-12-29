@@ -371,11 +371,71 @@ fn apply_pair(
     Some(())
 }
 
+/// Pair-set second-glyph digests, either heap-owned or zero-copy baked in `LYTX` v2.
+pub(crate) enum PairSetDigests<'a> {
+    Owned(Box<[SetDigest]>),
+    Baked(&'a [u8]),
+}
+
+impl<'a> PairSetDigests<'a> {
+    #[inline(always)]
+    pub fn may_have(&self, index: usize, glyph: u32) -> Option<bool> {
+        match self {
+            Self::Owned(slice) => slice.get(index).map(|d| d.may_have(glyph)),
+            Self::Baked(bytes) => {
+                let off = index.checked_mul(24)?;
+                let b = bytes.get(off..off + 24)?;
+                let masks = [
+                    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                    u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+                    u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+                ];
+                Some(SetDigest::may_have_masks(masks, glyph))
+            }
+        }
+    }
+
+    pub fn heap_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Owned(slice) if !slice.is_empty() => (slice.len() * size_of::<SetDigest>(), 1),
+            _ => (0, 0),
+        }
+    }
+
+    fn union_into(&self, budget: &Budget) -> Result<SetDigest, Exhausted> {
+        match self {
+            Self::Owned(slice) => {
+                budget.work(slice.len())?;
+                let mut seconds = SetDigest::new();
+                for digest in slice {
+                    seconds.union(digest);
+                }
+                Ok(seconds)
+            }
+            Self::Baked(bytes) => {
+                let count = bytes.len() / 24;
+                budget.work(count)?;
+                let mut seconds = SetDigest::new();
+                for i in 0..count {
+                    let b = &bytes[i * 24..(i + 1) * 24];
+                    let masks = [
+                        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+                        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+                        u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+                    ];
+                    seconds.union(&SetDigest::from_masks(masks));
+                }
+                Ok(seconds)
+            }
+        }
+    }
+}
+
 /// Pair adjustment by glyph pairs.
 pub(crate) struct PairPos1<'a> {
     pair_sets: Offsets<'a>,
     /// The second glyphs of each pair set.
-    pair_set_digests: Box<[SetDigest]>,
+    pub(crate) pair_set_digests: PairSetDigests<'a>,
     format1: ValueFormat,
     format2: ValueFormat,
     /// The width of a pair set's count and second glyphs.
@@ -383,6 +443,29 @@ pub(crate) struct PairPos1<'a> {
 }
 
 impl<'a> PairPos1<'a> {
+    #[inline(always)]
+    pub fn new_baked(table: &PairPosFormat1<'a>, baked_digests: &'a [u8]) -> Self {
+        let range = table.pair_set_offsets_byte_range();
+        Self {
+            pair_sets: Offsets::new(table.offset_data(), range, NARROW),
+            pair_set_digests: PairSetDigests::Baked(baked_digests),
+            format1: table.value_format1(),
+            format2: table.value_format2(),
+            width: NARROW as u8,
+        }
+    }
+
+    #[inline(always)]
+    pub fn new_wide_baked(table: &PairPosFormat3<'a>, baked_digests: &'a [u8]) -> Self {
+        let range = table.pair_set_offsets_byte_range();
+        Self {
+            pair_sets: Offsets::new(table.offset_data(), range, WIDE),
+            pair_set_digests: PairSetDigests::Baked(baked_digests),
+            format1: table.value_format1(),
+            format2: table.value_format2(),
+            width: WIDE as u8,
+        }
+    }
     pub fn new(table: &PairPosFormat1<'a>, budget: &Budget) -> Result<Self, Exhausted> {
         let range = table.pair_set_offsets_byte_range();
         Self::from_parts(
@@ -424,7 +507,7 @@ impl<'a> PairPos1<'a> {
         }
         Ok(Self {
             pair_sets,
-            pair_set_digests: digests.into_boxed_slice(),
+            pair_set_digests: PairSetDigests::Owned(digests.into_boxed_slice()),
             format1,
             format2,
             width: width as u8,
@@ -442,11 +525,7 @@ impl<'a> PairPos1<'a> {
     ) -> Option<()> {
         let index = index as usize;
         let (second_index, buf_idx, second) = second.get(ctx)?;
-        if self
-            .pair_set_digests
-            .get(index)
-            .is_some_and(|digest| !digest.may_have(second.to_u32()))
-        {
+        if self.pair_set_digests.may_have(index, second.to_u32()) == Some(false) {
             ctx.buffer
                 .unsafe_to_concat(Some(ctx.buffer.idx), Some(second_index + 1));
             return None;
@@ -478,12 +557,7 @@ impl<'a> PairPos1<'a> {
 
     /// The second glyphs of all pairs.
     pub fn seconds(&self, budget: &Budget) -> Result<SetDigest, Exhausted> {
-        budget.work(self.pair_set_digests.len())?;
-        let mut seconds = SetDigest::new();
-        for digest in &self.pair_set_digests {
-            seconds.union(digest);
-        }
-        Ok(seconds)
+        self.pair_set_digests.union_into(budget)
     }
 }
 
@@ -601,7 +675,7 @@ impl<'a> ClassPairs<'a> {
 }
 
 /// Caches of both classes of a glyph.
-struct PairPos2Caches {
+pub(crate) struct PairPos2Caches {
     class1: MappingCache,
     class2: MappingCache,
 }
@@ -642,12 +716,23 @@ fn pair_classes(
 pub(crate) struct PairPos2<'a> {
     class_def1: ClassDef<'a>,
     class_def2: ClassDef<'a>,
-    caches: Option<Box<PairPos2Caches>>,
+    pub(crate) caches: Option<Box<PairPos2Caches>>,
     /// The matrix of value records, by first and second class.
     records: ClassValueRecords<'a>,
 }
 
 impl<'a> PairPos2<'a> {
+    #[inline(always)]
+    pub fn new_baked(pairs: &ClassPairs<'a>) -> Option<Self> {
+        pairs.matrix.as_ref()?;
+        Some(Self {
+            class_def1: pairs.class_def1,
+            class_def2: pairs.class_def2,
+            caches: None,
+            records: pairs.records,
+        })
+    }
+
     pub fn new(
         pairs: &ClassPairs<'a>,
         with_caches: bool,
@@ -776,10 +861,21 @@ fn apply_kerning(
 pub(crate) struct PairKern1<'a> {
     pair_sets: Offsets<'a>,
     /// The second glyphs of each pair set.
-    pair_set_digests: Box<[SetDigest]>,
+    pub(crate) pair_set_digests: PairSetDigests<'a>,
 }
 
 impl<'a> PairKern1<'a> {
+    #[inline(always)]
+    pub fn new_baked(table: &PairPosFormat1<'a>, baked_digests: &'a [u8]) -> Option<Self> {
+        if !is_kerning(table.value_format1(), table.value_format2()) {
+            return None;
+        }
+        let range = table.pair_set_offsets_byte_range();
+        Some(Self {
+            pair_sets: Offsets::new(table.offset_data(), range, NARROW),
+            pair_set_digests: PairSetDigests::Baked(baked_digests),
+        })
+    }
     /// Returns `None` unless the subtable holds only kerning.
     pub fn new(table: &PairPosFormat1<'a>, budget: &Budget) -> Result<Option<Self>, Exhausted> {
         if !is_kerning(table.value_format1(), table.value_format2()) {
@@ -801,11 +897,7 @@ impl<'a> PairKern1<'a> {
     ) -> Option<()> {
         let index = index as usize;
         let (second_index, buf_idx, second) = second.get(ctx)?;
-        if self
-            .pair_set_digests
-            .get(index)
-            .is_some_and(|digest| !digest.may_have(second.to_u32()))
-        {
+        if self.pair_set_digests.may_have(index, second.to_u32()) == Some(false) {
             ctx.buffer
                 .unsafe_to_concat(Some(ctx.buffer.idx), Some(second_index + 1));
             return None;
@@ -831,12 +923,7 @@ impl<'a> SubtableDigests<'a> for PairKern1<'a> {
     const CACHES_COVERAGE: bool = true;
 
     fn digest_second(&self, budget: &Budget) -> Result<SetDigest, Exhausted> {
-        budget.work(self.pair_set_digests.len())?;
-        let mut seconds = SetDigest::new();
-        for digest in &self.pair_set_digests {
-            seconds.union(digest);
-        }
-        Ok(seconds)
+        self.pair_set_digests.union_into(budget)
     }
 }
 
@@ -845,7 +932,7 @@ impl<'a> SubtableDigests<'a> for PairKern1<'a> {
 pub(crate) struct PairKern2<'a> {
     class_def1: ClassDef<'a>,
     class_def2: ClassDef<'a>,
-    caches: Option<Box<PairPos2Caches>>,
+    pub(crate) caches: Option<Box<PairPos2Caches>>,
     /// The kern of each first class and second class.
     matrix: &'a [BigEndian<i16>],
     class1_count: u16,
@@ -853,6 +940,22 @@ pub(crate) struct PairKern2<'a> {
 }
 
 impl<'a> PairKern2<'a> {
+    #[inline(always)]
+    pub fn new_baked(pairs: &ClassPairs<'a>) -> Option<Self> {
+        if !is_kerning(pairs.format1, pairs.format2) {
+            return None;
+        }
+        let matrix = pairs.data.read_array(pairs.matrix.clone()?).ok()?;
+        Some(Self {
+            class_def1: pairs.class_def1,
+            class_def2: pairs.class_def2,
+            caches: None,
+            matrix,
+            class1_count: pairs.class1_count,
+            class2_count: pairs.class2_count,
+        })
+    }
+
     /// Returns `None` unless the subtable holds only kerning, in a matrix
     /// that can be read.
     pub fn new(

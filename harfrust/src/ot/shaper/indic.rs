@@ -423,10 +423,7 @@ impl IndicWouldSubstituteFeature {
         }
         for index in self.lookups.clone() {
             let lookup = map.lookup(LayoutTableKind::Gsub, index);
-            if ot
-                .lookup(LayoutTableKind::Gsub, lookup.index)
-                .is_some_and(|lookup| lookup.would_apply(&ctx) == Some(true))
-            {
+            if ot.would_apply_lookup(lookup.index, &ctx) {
                 return true;
             }
         }

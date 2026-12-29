@@ -95,6 +95,7 @@ pub use direction::Direction;
 pub use feature::Feature;
 pub use language::Language;
 pub use script::Script;
+pub use ot::lookup::LayoutHeapBreakdown;
 pub use shaper_font::{
     Advances, CharmapMode, FontFuncs, GlyphExtents, LayoutAccelMode, NominalGlyphs, RawAdvances,
     RawNominalGlyphs, ShaperFont,

@@ -391,6 +391,26 @@ impl<'a> LigatureSubst1<'a> {
         Self::from_sets(Offsets::new(table.offset_data(), range, WIDE), WIDE, budget)
     }
 
+    #[inline(always)]
+    pub fn new_baked(table: &LigatureSubstFormat1<'a>, seconds: SetDigest) -> Self {
+        let range = table.ligature_set_offsets_byte_range();
+        Self {
+            seconds,
+            ligature_sets: Offsets::new(table.offset_data(), range, NARROW),
+            width: NARROW as u8,
+        }
+    }
+
+    #[inline(always)]
+    pub fn new_wide_baked(table: &LigatureSubstFormat2<'a>, seconds: SetDigest) -> Self {
+        let range = table.ligature_set_offsets_byte_range();
+        Self {
+            seconds,
+            ligature_sets: Offsets::new(table.offset_data(), range, WIDE),
+            width: WIDE as u8,
+        }
+    }
+
     fn from_sets(
         ligature_sets: Offsets<'a>,
         width: usize,
@@ -623,8 +643,8 @@ fn apply_ligature<const W: usize>(ctx: &mut ApplyContext, ligature: &Ligature<W>
 pub(crate) struct ReverseChainSubst1<'a> {
     substitutes: Uints<'a>,
     /// The backtrack coverages, `None` where one can't be read.
-    backtrack: CoverageArray<'a>,
-    lookahead: CoverageArray<'a>,
+    pub(crate) backtrack: CoverageArray<'a>,
+    pub(crate) lookahead: CoverageArray<'a>,
 }
 
 impl<'a> ReverseChainSubst1<'a> {
@@ -670,6 +690,44 @@ impl<'a> ReverseChainSubst1<'a> {
                 budget,
             )?,
         }))
+    }
+
+    #[inline(always)]
+    pub fn new_baked(table: &ReverseChainSingleSubstFormat1<'a>) -> Option<Self> {
+        let data = table.offset_data();
+        let substitutes = Uints::new(data, table.substitute_glyph_ids_byte_range(), NARROW)?;
+        Some(Self {
+            substitutes,
+            backtrack: CoverageArray::uncached(Offsets::new(
+                data,
+                table.backtrack_coverage_offsets_byte_range(),
+                NARROW,
+            )),
+            lookahead: CoverageArray::uncached(Offsets::new(
+                data,
+                table.lookahead_coverage_offsets_byte_range(),
+                NARROW,
+            )),
+        })
+    }
+
+    #[inline(always)]
+    pub fn new_wide_baked(table: &ReverseChainSingleSubstFormat2<'a>) -> Option<Self> {
+        let data = table.offset_data();
+        let substitutes = Uints::new(data, table.substitute_glyph_ids_byte_range(), WIDE)?;
+        Some(Self {
+            substitutes,
+            backtrack: CoverageArray::uncached(Offsets::new(
+                data,
+                table.backtrack_coverage_offsets_byte_range(),
+                WIDE,
+            )),
+            lookahead: CoverageArray::uncached(Offsets::new(
+                data,
+                table.lookahead_coverage_offsets_byte_range(),
+                WIDE,
+            )),
+        })
     }
 
     pub fn apply(&self, ctx: &mut ApplyContext, index: u32) -> Option<()> {

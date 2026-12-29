@@ -177,6 +177,7 @@ pub fn apply_layout_table<T: LayoutTable>(
     ctx.feature_mask_starts = plan.ot_map.feature_mask_starts;
 
     let is_subst = T::KIND == LayoutTableKind::Gsub;
+    let use_v2_baked = ctx.layout.ot.use_lytx_v2_subtables(is_subst);
     let lytx = ctx.layout.ot.lytx().filter(|l| {
         if is_subst {
             l.has_gsub_digests()
@@ -192,6 +193,30 @@ pub fn apply_layout_table<T: LayoutTable>(
     for (stage_index, stage) in plan.ot_map.stages(T::KIND).iter().enumerate() {
         if let Some(table) = table {
             for lookup_map in plan.ot_map.stage_lookups(T::KIND, stage_index) {
+                if use_v2_baked {
+                    let Some((lytx, list_data, baked)) =
+                        ctx.layout.ot.baked_lookup(is_subst, lookup_map.index)
+                    else {
+                        continue;
+                    };
+                    if SetDigest::may_intersect_masks(baked.digest, &ctx.buffer.digest)
+                        && (produce_unsafe_to_concat
+                            || SetDigest::may_intersect_masks(
+                                baked.digest_second,
+                                &ctx.buffer.digest,
+                            ))
+                    {
+                        ctx.lookup_index = lookup_map.index;
+                        ctx.set_lookup_mask(lookup_map.mask);
+                        ctx.auto_zwj = lookup_map.auto_zwj;
+                        ctx.auto_zwnj = lookup_map.auto_zwnj;
+                        ctx.random_shift = lookup_map.random_shift;
+                        ctx.per_syllable = lookup_map.per_syllable;
+                        apply_string_baked::<T>(&mut ctx, lytx, list_data, is_subst, baked);
+                    }
+                    continue;
+                }
+
                 let lookup = if let Some(cached) = table.get_if_cached(lookup_map.index) {
                     let Some(lookup) = cached else {
                         continue;
@@ -316,6 +341,242 @@ fn apply_string<T: LayoutTable>(ctx: &mut ApplyContext, lookup: &CachedLookup) -
         ctx.buffer.idx = ctx.buffer.len - 1;
         ret = apply_backward(ctx, lookup);
     }
+    ret
+}
+
+fn apply_string_baked<T: LayoutTable>(
+    ctx: &mut ApplyContext,
+    lytx: read_fonts::tables::lytx::Lytx<'_>,
+    list_data: read_fonts::FontData<'_>,
+    is_subst: bool,
+    baked: read_fonts::tables::lytx::BakedLookup,
+) -> bool {
+    if ctx.buffer.is_empty() || ctx.lookup_mask() == 0 {
+        return false;
+    }
+
+    if !ctx.buffer.charge_ops(ctx.buffer.len / 16) {
+        return false;
+    }
+
+    let ret;
+    ctx.lookup_props = baked.props;
+    ctx.update_matchers();
+
+    if !baked.is_reversed() {
+        if !T::IN_PLACE {
+            ctx.buffer.clear_output();
+        }
+        ctx.buffer.idx = 0;
+        ret = apply_forward_baked(ctx, lytx, list_data, is_subst, baked);
+
+        if !T::IN_PLACE {
+            ctx.buffer.sync();
+        }
+    } else {
+        debug_assert!(!ctx.buffer.have_output);
+
+        ctx.buffer.idx = ctx.buffer.len - 1;
+        ret = apply_backward_baked(ctx, lytx, list_data, is_subst, baked);
+    }
+    ret
+}
+
+fn apply_forward_baked(
+    ctx: &mut ApplyContext,
+    lytx: read_fonts::tables::lytx::Lytx<'_>,
+    list_data: read_fonts::FontData<'_>,
+    is_subst: bool,
+    baked: read_fonts::tables::lytx::BakedLookup,
+) -> bool {
+    let mut ret = false;
+    let use_hot_subtable_cache = crate::ot::lookup::baked::baked_cache_enter(baked, ctx);
+
+    let ot = ctx.layout.ot;
+    let lookup_mask = ctx.lookup_mask();
+    let lookup_props = ctx.lookup_props;
+    let digest = baked.digest;
+
+    if baked.subtable_count == 1 {
+        let Some(single) =
+            crate::ot::lookup::baked::BakedSingleSubtable::from_lookup(lytx, list_data, is_subst, baked)
+        else {
+            if use_hot_subtable_cache {
+                crate::ot::lookup::baked::baked_cache_leave(baked, ctx);
+            }
+            return false;
+        };
+        let is_cached = use_hot_subtable_cache && baked.hot_subtable == 0;
+        while ctx.buffer.successful {
+            let idx = ctx.buffer.idx;
+            let infos = ctx.buffer.glyph_infos();
+            let mut j = idx;
+            while let Some(info) = infos.get(j) {
+                if SetDigest::may_have_masks(digest, info.glyph_id)
+                    && (info.mask & lookup_mask) != 0
+                    && check_glyph_property(ot, info, lookup_props)
+                {
+                    break;
+                }
+                j += 1;
+            }
+
+            if j > idx {
+                ctx.buffer.next_glyphs(j - idx);
+            }
+            if ctx.buffer.idx >= ctx.buffer.len {
+                break;
+            }
+
+            if single.apply(ctx, is_cached).is_some() {
+                ret = true;
+            } else {
+                ctx.buffer.next_glyph();
+            }
+        }
+    } else if baked.subtable_count <= 16 {
+        const MAX_STACK_SUBS: usize = 16;
+        let count = usize::from(baked.subtable_count);
+        let mut stack: [Option<crate::ot::lookup::baked::BakedSingleSubtable<'_>>; MAX_STACK_SUBS] =
+            [const { None }; MAX_STACK_SUBS];
+        for (pos, slot) in stack.iter_mut().take(count).enumerate() {
+            *slot = crate::ot::lookup::baked::BakedSingleSubtable::from_index(
+                lytx,
+                list_data,
+                is_subst,
+                baked.subtable_start + pos as u32,
+            );
+        }
+        let subs = &stack[..count];
+        let all_share = baked.all_share_second_glyph();
+        let hot = baked.hot_subtable;
+        while ctx.buffer.successful {
+            let idx = ctx.buffer.idx;
+            let infos = ctx.buffer.glyph_infos();
+            let mut j = idx;
+            while let Some(info) = infos.get(j) {
+                if SetDigest::may_have_masks(digest, info.glyph_id)
+                    && (info.mask & lookup_mask) != 0
+                    && check_glyph_property(ot, info, lookup_props)
+                {
+                    break;
+                }
+                j += 1;
+            }
+
+            if j > idx {
+                ctx.buffer.next_glyphs(j - idx);
+            }
+            if ctx.buffer.idx >= ctx.buffer.len {
+                break;
+            }
+
+            if crate::ot::lookup::baked::apply_baked_stack_slice(
+                subs,
+                all_share,
+                hot,
+                ctx,
+                use_hot_subtable_cache,
+            )
+            .is_some()
+            {
+                ret = true;
+            } else {
+                ctx.buffer.next_glyph();
+            }
+        }
+    } else {
+        while ctx.buffer.successful {
+            let idx = ctx.buffer.idx;
+            let infos = ctx.buffer.glyph_infos();
+            let mut j = idx;
+            while let Some(info) = infos.get(j) {
+                if SetDigest::may_have_masks(digest, info.glyph_id)
+                    && (info.mask & lookup_mask) != 0
+                    && check_glyph_property(ot, info, lookup_props)
+                {
+                    break;
+                }
+                j += 1;
+            }
+
+            if j > idx {
+                ctx.buffer.next_glyphs(j - idx);
+            }
+            if ctx.buffer.idx >= ctx.buffer.len {
+                break;
+            }
+
+            if crate::ot::lookup::baked::apply_baked_lookup(
+                lytx,
+                list_data,
+                is_subst,
+                baked,
+                ctx,
+                use_hot_subtable_cache,
+            )
+            .is_some()
+            {
+                ret = true;
+            } else {
+                ctx.buffer.next_glyph();
+            }
+        }
+    }
+
+    if use_hot_subtable_cache {
+        crate::ot::lookup::baked::baked_cache_leave(baked, ctx);
+    }
+
+    ret
+}
+
+fn apply_backward_baked(
+    ctx: &mut ApplyContext,
+    lytx: read_fonts::tables::lytx::Lytx<'_>,
+    list_data: read_fonts::FontData<'_>,
+    is_subst: bool,
+    baked: read_fonts::tables::lytx::BakedLookup,
+) -> bool {
+    let mut ret = false;
+    let ot = ctx.layout.ot;
+    let lookup_mask = ctx.lookup_mask();
+    let lookup_props = ctx.lookup_props;
+    let digest = baked.digest;
+
+    loop {
+        let candidate = ctx
+            .buffer
+            .info
+            .get(..=ctx.buffer.idx)
+            .unwrap_or_default()
+            .iter()
+            .rposition(|info| {
+                SetDigest::may_have_masks(digest, info.glyph_id)
+                    && (info.mask & lookup_mask) != 0
+                    && check_glyph_property(ot, info, lookup_props)
+            });
+
+        let Some(idx) = candidate else {
+            ctx.buffer.idx = 0;
+            break;
+        };
+
+        ctx.buffer.idx = idx;
+        ret |= crate::ot::lookup::baked::apply_baked_lookup(
+            lytx, list_data, is_subst, baked, ctx, false,
+        )
+        .is_some();
+
+        if !ctx.buffer.successful {
+            break;
+        }
+        if ctx.buffer.idx == 0 {
+            break;
+        }
+        ctx.buffer.idx -= 1;
+    }
+
     ret
 }
 

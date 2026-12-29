@@ -792,6 +792,11 @@ pub(crate) type MappingCache = Cache<
 pub(crate) struct RuleSetDigest(u64);
 
 impl RuleSetDigest {
+    #[inline(always)]
+    pub const fn from_raw(bits: u64) -> Self {
+        Self(bits)
+    }
+
     pub fn full() -> Self {
         Self(u64::MAX)
     }
@@ -992,15 +997,29 @@ impl<'a, 'f, 'c> ApplyContext<'a, 'f, 'c> {
         let saved_match_positions_len = self.match_positions_len;
 
         self.lookup_index = sub_lookup_index;
-        let applied = self
-            .layout
-            .ot
-            .lookup(self.table_index, sub_lookup_index)
-            .and_then(|lookup| {
-                self.lookup_props = lookup.props();
+        let is_subst = self.table_index == LayoutTableKind::Gsub;
+        let applied = if self.layout.ot.use_lytx_v2_subtables(is_subst) {
+            if let Some((lytx, list_data, baked)) =
+                self.layout.ot.baked_lookup(is_subst, sub_lookup_index)
+            {
+                self.lookup_props = baked.props;
                 self.update_matchers();
-                lookup.apply(self, false)
-            });
+                crate::ot::lookup::baked::apply_baked_lookup(
+                    lytx, list_data, is_subst, baked, self, false,
+                )
+            } else {
+                None
+            }
+        } else {
+            self.layout
+                .ot
+                .lookup(self.table_index, sub_lookup_index)
+                .and_then(|lookup| {
+                    self.lookup_props = lookup.props();
+                    self.update_matchers();
+                    lookup.apply(self, false)
+                })
+        };
         self.lookup_props = saved_props;
         self.lookup_index = saved_index;
         self.update_matchers();

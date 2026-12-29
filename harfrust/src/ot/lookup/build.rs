@@ -3,7 +3,8 @@
 use super::coverage::{ClassDef, Coverage};
 use super::{
     context, gpos, gsub, BinaryCache, CachedLookup, CachedSubtable, CachedSubtableKind,
-    CachedSubtables, CoverageCache, IntoKind, KindFns, LazySubtables, SubtableDigests,
+    CachedSubtables, CoverageCache, IntoKind, KindFns, LazyCachedSubtables, LazySubtables,
+    SubtableDigests,
 };
 use crate::budget::{Budget, Exhausted};
 use crate::once::Once;
@@ -151,7 +152,7 @@ fn build_lookup_from_lytx<'a>(
             hot_subtable,
             uses_class_cache,
             walk,
-            subtables: CachedSubtables::Lazy {
+            subtables: CachedSubtables::Lazy(Box::new(LazyCachedSubtables {
                 lytx,
                 lazy: LazySubtables {
                     tables: tables_arc.clone(),
@@ -163,7 +164,7 @@ fn build_lookup_from_lytx<'a>(
                     subtable_count: baked.subtable_count,
                     slots: slots.into_boxed_slice(),
                 },
-            },
+            })),
         });
     }
 

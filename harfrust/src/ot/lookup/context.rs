@@ -294,21 +294,52 @@ fn glyph_seconds<const W: usize>(
     Ok(valid.map_or_else(SetDigest::full, |()| digest))
 }
 
+/// Rule-set digests for `ChainContext2`, either heap-owned or zero-copy baked in `LYTX` v2.
+pub(crate) enum RuleSetDigests<'a> {
+    Owned(Box<[RuleSetDigest]>),
+    Baked(&'a [u8]),
+}
+
+impl<'a> RuleSetDigests<'a> {
+    #[inline(always)]
+    pub fn get(&self, index: usize) -> Option<RuleSetDigest> {
+        match self {
+            Self::Owned(slice) => slice.get(index).copied(),
+            Self::Baked(bytes) => {
+                let off = index.checked_mul(8)?;
+                let b = bytes.get(off..off + 8)?;
+                Some(RuleSetDigest::from_raw(u64::from_le_bytes([
+                    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                ])))
+            }
+        }
+    }
+
+    pub fn heap_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Owned(slice) if !slice.is_empty() => {
+                (slice.len() * size_of::<RuleSetDigest>(), 1)
+            }
+            _ => (0, 0),
+        }
+    }
+}
+
 /// Chained context by glyph class sequences, or context by glyph class
 /// sequences.
 pub(crate) struct ChainContext2<'a> {
     backtrack: ClassDef<'a>,
     input: ClassDef<'a>,
     lookahead: ClassDef<'a>,
-    class_caches: Option<Box<ChainClassCaches>>,
+    pub(crate) class_caches: Option<Box<ChainClassCaches>>,
     rule_sets: RuleSets<'a>,
     layout: RuleLayout,
     /// The first input class of each rule set's rules.
-    rule_set_digests: Box<[RuleSetDigest]>,
+    pub(crate) rule_set_digests: RuleSetDigests<'a>,
 }
 
 /// Caches of the input and lookahead classes of a glyph.
-struct ChainClassCaches {
+pub(crate) struct ChainClassCaches {
     input: MappingCache,
     lookahead: MappingCache,
 }
@@ -413,10 +444,90 @@ impl<'a> ChainContext2<'a> {
                     lookahead: MappingCache::new(),
                 })
             }),
-            rule_set_digests: rule_set_digests(&rule_sets, layout, budget)?,
+            rule_set_digests: RuleSetDigests::Owned(rule_set_digests(&rule_sets, layout, budget)?),
             rule_sets,
             layout,
         })
+    }
+
+    #[inline(always)]
+    pub fn new_baked(
+        table: &ChainedSequenceContextFormat2<'a>,
+        baked_backtrack: Option<ClassDef<'a>>,
+        baked_input: Option<ClassDef<'a>>,
+        baked_lookahead: Option<ClassDef<'a>>,
+        baked_digests: &'a [u8],
+    ) -> Self {
+        let range = table.chained_class_seq_rule_set_offsets_byte_range();
+        Self {
+            backtrack: baked_backtrack
+                .unwrap_or_else(|| ClassDef::new(table.backtrack_class_def())),
+            input: baked_input.unwrap_or_else(|| ClassDef::new(table.input_class_def())),
+            lookahead: baked_lookahead
+                .unwrap_or_else(|| ClassDef::new(table.lookahead_class_def())),
+            class_caches: None,
+            rule_sets: RuleSets::new(table.offset_data(), range, NARROW.into()),
+            layout: RuleLayout::new(true, NARROW),
+            rule_set_digests: RuleSetDigests::Baked(baked_digests),
+        }
+    }
+
+    #[inline(always)]
+    pub fn new_wide_baked(
+        table: &ChainedSequenceContextFormat5<'a>,
+        baked_backtrack: Option<ClassDef<'a>>,
+        baked_input: Option<ClassDef<'a>>,
+        baked_lookahead: Option<ClassDef<'a>>,
+        baked_digests: &'a [u8],
+    ) -> Self {
+        let range = table.chained_class_seq_rule_set_offsets_byte_range();
+        Self {
+            backtrack: baked_backtrack
+                .unwrap_or_else(|| ClassDef::new(table.backtrack_class_def())),
+            input: baked_input.unwrap_or_else(|| ClassDef::new(table.input_class_def())),
+            lookahead: baked_lookahead
+                .unwrap_or_else(|| ClassDef::new(table.lookahead_class_def())),
+            class_caches: None,
+            rule_sets: RuleSets::new(table.offset_data(), range, WIDE.into()),
+            layout: RuleLayout::new(true, WIDE),
+            rule_set_digests: RuleSetDigests::Baked(baked_digests),
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_plain_baked(
+        table: &SequenceContextFormat2<'a>,
+        baked_input: Option<ClassDef<'a>>,
+        baked_digests: &'a [u8],
+    ) -> Self {
+        let range = table.class_seq_rule_set_offsets_byte_range();
+        Self {
+            backtrack: ClassDef::None,
+            input: baked_input.unwrap_or_else(|| ClassDef::new(table.class_def())),
+            lookahead: ClassDef::None,
+            class_caches: None,
+            rule_sets: RuleSets::new(table.offset_data(), range, NARROW.into()),
+            layout: RuleLayout::new(false, NARROW),
+            rule_set_digests: RuleSetDigests::Baked(baked_digests),
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_plain_wide_baked(
+        table: &SequenceContextFormat5<'a>,
+        baked_input: Option<ClassDef<'a>>,
+        baked_digests: &'a [u8],
+    ) -> Self {
+        let range = table.class_seq_rule_set_offsets_byte_range();
+        Self {
+            backtrack: ClassDef::None,
+            input: baked_input.unwrap_or_else(|| ClassDef::new(table.class_def())),
+            lookahead: ClassDef::None,
+            class_caches: None,
+            rule_sets: RuleSets::new(table.offset_data(), range, WIDE.into()),
+            layout: RuleLayout::new(false, WIDE),
+            rule_set_digests: RuleSetDigests::Baked(baked_digests),
+        }
     }
 
     fn rule_set(&self, index: usize) -> Option<Rules<'a>> {
@@ -484,7 +595,7 @@ impl<'a> ChainContext2<'a> {
             ctx,
             self.rule_set(index)?,
             &matchers,
-            self.rule_set_digests.get(index).copied(),
+            self.rule_set_digests.get(index),
             &|info| self.input_class(info, class_cache),
         )
     }
@@ -532,9 +643,9 @@ impl<'a> SubtableDigests<'a> for ChainContext2<'a> {
 /// glyph.
 pub(crate) struct ChainContext3<'a> {
     /// The coverages of the input glyphs after the first.
-    inputs: CoverageArray<'a>,
-    backtrack: CoverageArray<'a>,
-    lookahead: CoverageArray<'a>,
+    pub(crate) inputs: CoverageArray<'a>,
+    pub(crate) backtrack: CoverageArray<'a>,
+    pub(crate) lookahead: CoverageArray<'a>,
     records: &'a [SequenceLookupRecord],
     chained: bool,
 }
@@ -596,6 +707,63 @@ impl<'a> ChainContext3<'a> {
             records,
             chained: false,
         })
+    }
+
+    #[inline(always)]
+    pub fn new_baked(table: &ChainedSequenceContextFormat3<'a>) -> Self {
+        let data = table.offset_data();
+        let narrow = NARROW.into();
+        Self {
+            inputs: CoverageArray::uncached(Offsets::after_first(
+                data,
+                table.input_coverage_offsets_byte_range(),
+                narrow,
+            )),
+            backtrack: CoverageArray::uncached(Offsets::new(
+                data,
+                table.backtrack_coverage_offsets_byte_range(),
+                narrow,
+            )),
+            lookahead: CoverageArray::uncached(Offsets::new(
+                data,
+                table.lookahead_coverage_offsets_byte_range(),
+                narrow,
+            )),
+            records: table.seq_lookup_records(),
+            chained: true,
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_plain_baked(table: &SequenceContextFormat3<'a>) -> Self {
+        let range = table.coverage_offsets_byte_range();
+        Self {
+            inputs: CoverageArray::uncached(Offsets::after_first(
+                table.offset_data(),
+                range,
+                NARROW.into(),
+            )),
+            backtrack: CoverageArray::default(),
+            lookahead: CoverageArray::default(),
+            records: table.seq_lookup_records(),
+            chained: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_plain_wide_baked(table: &SequenceContextFormat6<'a>) -> Self {
+        let range = table.coverage_offsets_byte_range();
+        Self {
+            inputs: CoverageArray::uncached(Offsets::after_first(
+                table.offset_data(),
+                range,
+                WIDE.into(),
+            )),
+            backtrack: CoverageArray::default(),
+            lookahead: CoverageArray::default(),
+            records: table.seq_lookup_records(),
+            chained: false,
+        }
     }
 
     pub fn apply(&self, ctx: &mut ApplyContext, _index: u32) -> Option<()> {

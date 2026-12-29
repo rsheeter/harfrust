@@ -44,8 +44,8 @@ pub enum CharmapMode {
 /// accelerator table when present.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LayoutAccelMode {
-    /// Use all available `LYTX` sections (GDEF, lookup/subtable digests, and
-    /// flat `ClassDef` arrays) when a valid `LYTX` table is present.
+    /// Use all available `LYTX` sections (preferring v2 zero-copy subtables
+    /// when present, otherwise v1 digests + flat `ClassDef`s).
     #[default]
     Auto,
     /// Ignore `LYTX` completely and use baseline HarfRust layout accelerators.
@@ -53,9 +53,13 @@ pub enum LayoutAccelMode {
     /// Use baked `LYTX` `GDEF` properties/mark sets and lookup/subtable
     /// `SetDigest` gating, without flat `ClassDef` arrays.
     LytxDigestsAndGdef,
-    /// Use all baked `LYTX` sections, including deduplicated flat `ClassDef`
+    /// Use all baked `LYTX` v1 sections, including deduplicated flat `ClassDef`
     /// arrays that eliminate `PairPos2Caches` and `ChainClassCaches`.
     LytxFull,
+    /// Use `LYTX` v2 zero-copy baked subtables, executing warmed lookups
+    /// directly against `mmap` slices without allocating per-lookup or
+    /// per-subtable heap caches.
+    LytxV2Subtables,
 }
 
 /// A font configured for shaping and font queries.
@@ -913,6 +917,16 @@ pub(crate) struct LayoutData<'a> {
 }
 
 impl<'a> ShaperFont<'a, '_> {
+    /// Returns an exact heap breakdown of cached GSUB/GPOS lookup structures.
+    pub fn layout_heap_breakdown(&self) -> crate::ot::lookup::LayoutHeapBreakdown {
+        let mut out = crate::ot::lookup::LayoutHeapBreakdown::default();
+        if let Some(cache) = self.cache {
+            cache.ot.gsub.accumulate_heap_breakdown(&mut out);
+            cache.ot.gpos.accumulate_heap_breakdown(&mut out);
+        }
+        out
+    }
+
     pub(crate) fn layout(&self) -> LayoutData<'_> {
         LayoutData {
             ot: &self.ot,

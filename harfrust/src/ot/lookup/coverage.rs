@@ -52,6 +52,12 @@ impl<'a> CoverageArray<'a> {
         ))
     }
 
+    /// Zero-copy uncached coverage array reading directly from `offsets` with zero heap allocation.
+    #[inline(always)]
+    pub fn uncached(offsets: Offsets<'a>) -> Self {
+        Self::Uncached(offsets)
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Cached(coverages) => coverages.len(),
@@ -67,6 +73,15 @@ impl<'a> CoverageArray<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn heap_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Cached(coverages) if !coverages.is_empty() => {
+                (coverages.len() * size_of::<Coverage<'a>>(), 1)
+            }
+            _ => (0, 0),
+        }
     }
 
     /// Missing or unreadable coverages cover no glyphs, in either form.

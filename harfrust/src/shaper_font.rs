@@ -156,7 +156,7 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
         let fcmx = font.fcmx();
         let mut ot = ot;
         if let Some(f) = fcmx {
-            ot.set_fcmx_glyphs(f.glyphs_bytes());
+            ot.set_fcmx_glyphs(f.glyphs_bytes(), f.has_gdef_classes());
         }
         let cmap_cache = if fcmx.is_none() && cmpt.is_none() {
             cache.map(LayoutCache::cmap)
@@ -222,9 +222,11 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
         let use_fcmx = matches!(self.metrics_mode, MetricsMode::Auto | MetricsMode::FcmxOnly)
             && self.fcmx.is_some();
         if use_fcmx {
-            self.ot.set_fcmx_glyphs(self.fcmx.unwrap().glyphs_bytes());
+            let f = self.fcmx.unwrap();
+            self.ot
+                .set_fcmx_glyphs(f.glyphs_bytes(), f.has_gdef_classes());
         } else {
-            self.ot.set_fcmx_glyphs(&[]);
+            self.ot.set_fcmx_glyphs(&[], false);
         }
         self.cmap_cache = match self.charmap_mode {
             CharmapMode::Cached => self.cache.map(LayoutCache::cmap),

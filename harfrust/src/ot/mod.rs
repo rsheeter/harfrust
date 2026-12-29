@@ -391,6 +391,7 @@ pub struct OtData<'a> {
     /// resolve per feature at `coords`.
     pub has_lookup_variations: bool,
     pub(crate) fcmx_glyphs: &'a [u8],
+    pub(crate) fcmx_has_gdef_classes: bool,
 }
 
 static EMPTY_OT_CACHE: OtCache = OtCache {
@@ -412,6 +413,7 @@ pub(crate) static EMPTY_OT_DATA: OtData<'static> = OtData {
     feature_variations: [None; 2],
     has_lookup_variations: false,
     fcmx_glyphs: &[],
+    fcmx_has_gdef_classes: false,
 };
 
 impl<'a> OtData<'a> {
@@ -433,11 +435,13 @@ impl<'a> OtData<'a> {
             feature_variations: [variations.gsub, variations.gpos],
             has_lookup_variations: variations.has_lookup_variations,
             fcmx_glyphs: &[],
+            fcmx_has_gdef_classes: false,
         }
     }
 
-    pub(crate) fn set_fcmx_glyphs(&mut self, glyphs: &'a [u8]) {
+    pub(crate) fn set_fcmx_glyphs(&mut self, glyphs: &'a [u8], has_gdef_classes: bool) {
         self.fcmx_glyphs = glyphs;
+        self.fcmx_has_gdef_classes = has_gdef_classes;
     }
 
     pub fn gsub(&self) -> Option<GsubTable<'a>> {
@@ -468,14 +472,36 @@ impl<'a> OtData<'a> {
     }
 
     pub fn has_glyph_classes(&self) -> bool {
-        !self.tables.gdef.classes.is_none()
+        self.fcmx_has_gdef_classes || !self.tables.gdef.classes.is_none()
     }
 
     pub fn glyph_class(&self, glyph_id: u32) -> u16 {
+        if self.fcmx_has_gdef_classes && !self.fcmx_glyphs.is_empty() {
+            let off = (glyph_id as usize).wrapping_mul(4);
+            if let Some(pair) = self.fcmx_glyphs.get(off + 2..off + 4) {
+                let props = u16::from_le_bytes([pair[0], pair[1]]);
+                if props & GlyphPropsFlags::BASE_GLYPH.bits() != 0 {
+                    return 1;
+                } else if props & GlyphPropsFlags::LIGATURE.bits() != 0 {
+                    return 2;
+                } else if props & GlyphPropsFlags::MARK.bits() != 0 {
+                    return 3;
+                }
+            }
+            return 0;
+        }
         self.tables.gdef.classes.get(GlyphId::new(glyph_id)) as u16
     }
 
     pub fn glyph_mark_attachment_class(&self, glyph_id: u32) -> u16 {
+        if self.fcmx_has_gdef_classes && !self.fcmx_glyphs.is_empty() {
+            let off = (glyph_id as usize).wrapping_mul(4);
+            if let Some(pair) = self.fcmx_glyphs.get(off + 2..off + 4) {
+                let props = u16::from_le_bytes([pair[0], pair[1]]);
+                return props >> 8;
+            }
+            return 0;
+        }
         // Glyph props keep only the low bits, as in HarfBuzz.
         self.tables.gdef.mark_classes.get(GlyphId::new(glyph_id)) as u16
     }

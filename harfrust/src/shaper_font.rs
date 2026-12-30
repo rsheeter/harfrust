@@ -4,7 +4,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{mem::size_of, ops::Deref, ptr, slice};
 use read_fonts::tables::cmap::{MapVariant, UvsSubtable};
 use read_fonts::tables::cmpt::Cmpt;
-use read_fonts::tables::fmtx::{Fcmx, Fmtx};
+use read_fonts::tables::fcmx::Fcmx;
 use read_fonts::types::GlyphId;
 use read_fonts::TableProvider;
 use yoke::{Yoke, Yokeable};
@@ -41,16 +41,14 @@ pub enum CharmapMode {
     CmptOnly,
 }
 
-/// Selects how [`ShaperFont`] resolves horizontal metrics (`hmtx`/`HVAR`) and fused `GDEF`.
+/// Selects how [`ShaperFont`] resolves fused `cmap` + `hmtx` (+ flat `HVAR`) + `GDEF` (`FCMX`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MetricsMode {
-    /// Use `FCMX` when present, else `FMTX` when present, else standard `hmtx`/`HVAR`/`GDEF`.
+    /// Use fused `FCMX` when present, else standard `cmap`/`hmtx`/`HVAR`/`GDEF`.
     #[default]
     Auto,
-    /// Ignore `FMTX` and `FCMX`; always use standard `hmtx`/`HVAR` and `GDEF` cache.
+    /// Ignore `FCMX`; always use standard `hmtx`/`HVAR` and `GDEF` cache.
     Baseline,
-    /// Use standalone `FMTX` for horizontal metrics (+ flat `HVAR`) when present, ignoring `FCMX`.
-    FmtxOnly,
     /// Use fused `FCMX` for `cmap` + `hmtx` (+ flat `HVAR`) + `GDEF` + single-pass ASCII fast path.
     FcmxOnly,
 }
@@ -70,7 +68,6 @@ pub struct ShaperFont<'a, 'f> {
     charmap: Charmap<'a>,
     cmpt: Option<&'a Cmpt<'a>>,
     cmpt_flat: &'a [u8],
-    fmtx: Option<&'a Fmtx<'a>>,
     fcmx: Option<&'a Fcmx<'a>>,
     charmap_mode: CharmapMode,
     metrics_mode: MetricsMode,
@@ -98,7 +95,6 @@ const _: () = {
             charmap,
             cmpt,
             cmpt_flat,
-            fmtx,
             fcmx,
             charmap_mode,
             metrics_mode,
@@ -119,7 +115,6 @@ const _: () = {
         assert_send_sync(charmap);
         assert_send_sync(cmpt);
         assert_send_sync(cmpt_flat);
-        assert_send_sync(fmtx);
         assert_send_sync(fcmx);
         assert_send_sync(charmap_mode);
         assert_send_sync(metrics_mode);
@@ -152,7 +147,6 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
         let scale = Scale::default();
         let cmpt = font.cmpt();
         let cmpt_flat = cmpt.map_or(&[][..], Cmpt::flat_prefix);
-        let fmtx = font.fmtx();
         let fcmx = font.fcmx();
         let mut ot = ot;
         if let Some(f) = fcmx {
@@ -172,7 +166,6 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
             charmap: font.charmap(),
             cmpt,
             cmpt_flat,
-            fmtx,
             fcmx,
             charmap_mode: CharmapMode::Auto,
             metrics_mode: MetricsMode::Auto,
@@ -241,17 +234,13 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
     pub(crate) fn active_fcmx(&self) -> Option<&'a Fcmx<'a>> {
         match self.metrics_mode {
             MetricsMode::Auto | MetricsMode::FcmxOnly => self.fcmx,
-            MetricsMode::Baseline | MetricsMode::FmtxOnly => None,
+            MetricsMode::Baseline => None,
         }
     }
 
     #[inline(always)]
-    pub(crate) fn active_fmtx(&self) -> Option<&'a Fmtx<'a>> {
-        match self.metrics_mode {
-            MetricsMode::Auto if self.fcmx.is_none() => self.fmtx,
-            MetricsMode::FmtxOnly => self.fmtx,
-            _ => None,
-        }
+    pub(crate) fn fcmx_scalars(&self) -> &[read_fonts::types::Fixed] {
+        self.font.fcmx_scalars()
     }
 
     #[inline(always)]
@@ -476,25 +465,10 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
                     self.scale.clamp_x_advance(self.scale.scale_x(adv))
                 };
             } else if fcmx.var_section().is_some() {
-                let scalars = self.font.fmtx_scalars();
+                let scalars = self.font.fcmx_scalars();
                 return self
                     .scale
                     .scale_and_clamp_x_f48dot16(fcmx.advance_varied(glyph, scalars));
-            }
-        } else if let Some(fmtx) = self.active_fmtx() {
-            let coords = self.font.normalized_coords();
-            if coords.is_empty() {
-                let adv = i32::from(fmtx.advance(glyph));
-                return if self.scale.is_x_identity() {
-                    adv
-                } else {
-                    self.scale.clamp_x_advance(self.scale.scale_x(adv))
-                };
-            } else if fmtx.var_section().is_some() {
-                let scalars = self.font.fmtx_scalars();
-                return self
-                    .scale
-                    .scale_and_clamp_x_f48dot16(fmtx.advance_varied(glyph, scalars));
             }
         }
         self.scale
@@ -527,34 +501,11 @@ impl<'a, 'f> ShaperFont<'a, 'f> {
                 }
                 return;
             } else if fcmx.var_section().is_some() {
-                let scalars = self.font.fmtx_scalars();
+                let scalars = self.font.fcmx_scalars();
                 for (glyph, out) in advances {
                     *out = self
                         .scale
                         .scale_and_clamp_x_f48dot16(fcmx.advance_varied(glyph, scalars));
-                }
-                return;
-            }
-        } else if let Some(fmtx) = self.active_fmtx() {
-            let coords = self.font.normalized_coords();
-            if coords.is_empty() {
-                if self.scale.is_x_identity() {
-                    for (glyph, out) in advances {
-                        *out = i32::from(fmtx.advance(glyph));
-                    }
-                } else {
-                    for (glyph, out) in advances {
-                        let adv = i32::from(fmtx.advance(glyph));
-                        *out = self.scale.clamp_x_advance(self.scale.scale_x(adv));
-                    }
-                }
-                return;
-            } else if fmtx.var_section().is_some() {
-                let scalars = self.font.fmtx_scalars();
-                for (glyph, out) in advances {
-                    *out = self
-                        .scale
-                        .scale_and_clamp_x_f48dot16(fmtx.advance_varied(glyph, scalars));
                 }
                 return;
             }

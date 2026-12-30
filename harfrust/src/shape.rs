@@ -224,12 +224,16 @@ impl OtShapeContext<'_, '_, '_> {
 
     /// Single-pass fused `FCMX` fast path for printable LTR ASCII runs:
     /// resolves `codepoint -> (gid, advance, gdef_props)` in one 8-byte LE load,
-    /// populates `glyph_props` + `SetDigest` + `pos.x_advance` simultaneously,
+    /// populates `glyph_props` + `SetDigest` + `pos.x_advance` simultaneously
+    /// (including flat `HVAR` deltas at non-default variable coordinates),
     /// and skips `position_default` when GSUB makes zero substitutions.
     fn try_fused_ascii_substitute_pre(&mut self) -> Option<bool> {
         let fcmx = self.font.active_fcmx()?;
+        let has_var_coords = !self.font.normalized_coords().is_empty();
+        if has_var_coords && fcmx.var_section().is_none() {
+            return None;
+        }
         if !self.font.has_no_funcs()
-            || !self.font.normalized_coords().is_empty()
             || self.buffer.direction != Direction::LeftToRight
             || self.target_direction != Direction::LeftToRight
             || self.plan.apply_morx
@@ -258,29 +262,54 @@ impl OtShapeContext<'_, '_, '_> {
             self.buffer.pos.resize(len, GlyphPosition::default());
         }
 
-        let scale_id = self.font.scale.is_x_identity();
         let mut digest = crate::set_digest::SetDigest::new();
-        for (info, pos) in self.buffer.info[..len]
-            .iter_mut()
-            .zip(self.buffer.pos[..len].iter_mut())
-        {
-            let (gid, adv, gdef_props) = fcmx.lookup_latin1(info.glyph_id).unwrap();
-            let gid32 = u32::from(gid);
-            info.glyph_id = gid32;
-            info.set_glyph_props(gdef_props);
-            info.set_lig_props(0);
-            digest.add(gid32);
-            pos.x_advance = if scale_id {
-                i32::from(adv)
-            } else {
-                self.font
+        if has_var_coords {
+            let scalars = self.font.fcmx_scalars();
+            for (info, pos) in self.buffer.info[..len]
+                .iter_mut()
+                .zip(self.buffer.pos[..len].iter_mut())
+            {
+                let (gid, _adv, gdef_props) = fcmx.lookup_latin1(info.glyph_id).unwrap();
+                let gid32 = u32::from(gid);
+                info.glyph_id = gid32;
+                info.set_glyph_props(gdef_props);
+                info.set_lig_props(0);
+                digest.add(gid32);
+                pos.x_advance = self
+                    .font
                     .scale
-                    .clamp_x_advance(self.font.scale.scale_x(i32::from(adv)))
-            };
-            pos.y_advance = 0;
-            pos.x_offset = 0;
-            pos.y_offset = 0;
-            pos.var = 0;
+                    .scale_and_clamp_x_f48dot16(
+                        fcmx.advance_varied(read_fonts::types::GlyphId::new(gid32), scalars),
+                    );
+                pos.y_advance = 0;
+                pos.x_offset = 0;
+                pos.y_offset = 0;
+                pos.var = 0;
+            }
+        } else {
+            let scale_id = self.font.scale.is_x_identity();
+            for (info, pos) in self.buffer.info[..len]
+                .iter_mut()
+                .zip(self.buffer.pos[..len].iter_mut())
+            {
+                let (gid, adv, gdef_props) = fcmx.lookup_latin1(info.glyph_id).unwrap();
+                let gid32 = u32::from(gid);
+                info.glyph_id = gid32;
+                info.set_glyph_props(gdef_props);
+                info.set_lig_props(0);
+                digest.add(gid32);
+                pos.x_advance = if scale_id {
+                    i32::from(adv)
+                } else {
+                    self.font
+                        .scale
+                        .clamp_x_advance(self.font.scale.scale_x(i32::from(adv)))
+                };
+                pos.y_advance = 0;
+                pos.x_offset = 0;
+                pos.y_offset = 0;
+                pos.var = 0;
+            }
         }
         self.buffer.content_type = Some(ContentType::Glyphs);
         self.buffer.digest = digest;
